@@ -134,13 +134,31 @@ class ControlConnection:
         self._ping_sent_at = time.monotonic()
         await self.send(ControlMessageType.PING, {"timestamp": self._ping_sent_at})
 
-    async def send_switch_focus(self, target_peer: str, entry_x: int, entry_y: int) -> None:
-        """Notify peer of an edge-crossing focus switch."""
-        await self.send(ControlMessageType.SWITCH_FOCUS, {
+    async def send_switch_focus(
+        self,
+        target_peer: str,
+        entry_x: int,
+        entry_y: int,
+        *,
+        tour: bool = False,
+        release: bool = False,
+    ) -> None:
+        """Notify peer of an edge-crossing focus switch.
+
+        *tour* marks a brief keep-awake visit (the peer restores its cursor
+        afterwards); *release* tells a peer we were driving that the
+        controller has taken focus back without an edge crossing.
+        """
+        payload: dict[str, Any] = {
             "target": target_peer,
             "entry_x": entry_x,
             "entry_y": entry_y,
-        })
+        }
+        if tour:
+            payload["tour"] = True
+        if release:
+            payload["release"] = True
+        await self.send(ControlMessageType.SWITCH_FOCUS, payload)
 
     async def send_screen_config(self, offset_x: int, offset_y: int) -> None:
         """Tell the peer where its monitors sit in our layout space.

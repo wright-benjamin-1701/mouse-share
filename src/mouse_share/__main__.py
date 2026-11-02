@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 from mouse_share.app import App
 from mouse_share.config import load_config
+from mouse_share.net.local_api import DEFAULT_LOCAL_API_PORT
 from mouse_share.net.protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
 from mouse_share.platform import create_capture_backend, create_emulate_backend
 
@@ -46,6 +47,13 @@ def main() -> int:
         type=int,
         default=None,
         help=f"UDP event port (default: {DEFAULT_UDP_PORT})",
+    )
+    parser.add_argument(
+        "--local-api-port",
+        type=int,
+        default=None,
+        help=f"Loopback API port for companion apps like mouse-jiggler; 0 disables "
+             f"(default: {DEFAULT_LOCAL_API_PORT})",
     )
     parser.add_argument(
         "--config",
@@ -94,6 +102,7 @@ def main() -> int:
         local_peer_id=args.peer_id or config.local_peer_id or platform.node(),
         tcp_port=args.tcp_port or config.tcp_port,
         udp_port=args.udp_port or config.udp_port,
+        local_api_port=config.local_api_port if args.local_api_port is None else args.local_api_port,
     )
 
     try:

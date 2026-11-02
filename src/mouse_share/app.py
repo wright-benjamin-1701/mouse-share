@@ -15,6 +15,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
@@ -30,6 +31,7 @@ from mouse_share.net.control import (
     connect_to_peer,
 )
 from mouse_share.net.link_selector import run_probe_responder, select_best_link
+from mouse_share.net.local_api import LocalApiServer
 from mouse_share.net.protocol import (
     DEFAULT_TCP_PORT,
     MAX_CONTROL_MESSAGE_SIZE,
@@ -141,6 +143,12 @@ class App:
         # Last clipboard text sent or received, to stop relay loops
         self._last_clipboard: str | None = None
 
+        # Companion-app API (mouse-jiggler) and keep-awake tours
+        self._local_api: LocalApiServer | None = None
+        self._last_real_input: float | None = None  # monotonic, physical input only
+        self._tour_abort: asyncio.Event | None = None  # set while a tour runs
+        self._tour_restore_pos: tuple[int, int] | None = None  # controlled side
+
     @property
     def state(self) -> AppState:
         return self._state
@@ -251,6 +259,15 @@ class App:
             bind_port=udp_port,
         )
 
+        if self._config.local_api_port:
+            self._local_api = LocalApiServer(self._on_local_request)
+            try:
+                await self._local_api.start(port=self._config.local_api_port)
+                log.info("Local API listening on 127.0.0.1:%d", self._config.local_api_port)
+            except OSError as e:
+                log.warning("Local API disabled: port %d unavailable (%s)", self._config.local_api_port, e)
+                self._local_api = None
+
         self._state = AppState.ACTIVE_LOCAL
         log.info("Ready — local focus active (%s)", self._config.local_peer_id)
 
@@ -280,6 +297,8 @@ class App:
 
         if self._control_server is not None:
             await self._control_server.stop()
+        if self._local_api is not None:
+            await self._local_api.stop()
         if self._udp_transport is not None:
             await self._udp_transport.stop()
         if self._probe_transport is not None:
@@ -534,6 +553,9 @@ class App:
         await conn.send_hello(self._local_monitors)
 
         async def on_switch_focus(payload: dict[str, Any]) -> None:
+            if payload.get("release"):
+                self._on_release_from_controller(conn)
+                return
             # The hello precedes SWITCH_FOCUS on the stream, so peer_info is set
             self._on_focus_from_controller(
                 conn, str(conn.peer_info.get("hostname", peer)), payload,
@@ -604,9 +626,21 @@ class App:
 
     def _handle_captured_event(self, event: InputEvent) -> None:
         """Process a captured event on the event loop."""
+        # Capture only reports physical input (injected events are skipped)
+        self._last_real_input = time.monotonic()
         if isinstance(event, MouseMove) and not self._seen_mouse_move:
             self._seen_mouse_move = True
             log.debug("Capture is delivering mouse moves (first: %s)", event)
+
+        if self._tour_abort is not None:
+            # The user touched the mouse/keyboard mid-tour: they're at this
+            # machine, so stop touring, come straight home, and don't
+            # forward the event.
+            self._tour_abort.set()
+            if self._state == AppState.ACTIVE_REMOTE:
+                log.info("Real input during keep-awake tour; returning focus")
+                self._return_focus_local(notify_peer=True)
+                return
 
         if self._state == AppState.ACTIVE_LOCAL:
             # In ACTIVE_LOCAL, events pass through to local OS (not suppressed)
@@ -625,11 +659,13 @@ class App:
             self._sent_held.update(event)
             self._udp_transport.queue_event(event)
 
-    def _initiate_focus_switch(self, target_screen_id: str, entry_x: int, entry_y: int) -> None:
+    def _initiate_focus_switch(
+        self, target_screen_id: str, entry_x: int, entry_y: int, *, tour: bool = False,
+    ) -> None:
         """Switch focus to a remote peer.
 
         *target_screen_id* is a layout key (``"peer:N"``); *entry_x*/*entry_y*
-        are relative to that monitor's origin.
+        are relative to that monitor's origin. *tour* marks a keep-awake visit.
         """
         peer_id = _peer_of(target_screen_id)
         conn = self._peer_connections.get(peer_id)
@@ -650,7 +686,132 @@ class App:
 
         # Send SWITCH_FOCUS over TCP (fire-and-forget from sync context)
         if self._loop is not None:
-            self._loop.create_task(conn.send_switch_focus(target_screen_id, entry_x, entry_y))
+            extra = {"tour": True} if tour else {}
+            self._loop.create_task(conn.send_switch_focus(target_screen_id, entry_x, entry_y, **extra))
+
+    def _return_focus_local(self, *, notify_peer: bool) -> None:
+        """Take focus back from the peer we're driving, without an edge crossing."""
+        peer_id = self._remote_peer_id
+        releases = self._sent_held.release_events()
+        if self._udp_transport is not None:
+            for release in releases:
+                self._udp_transport.queue_event(release)
+            self._udp_transport.flush_now()
+        self._state = AppState.ACTIVE_LOCAL
+        self._remote_peer_id = None
+        self._capture.set_suppressing(False)
+        conn = self._peer_connections.get(peer_id) if peer_id is not None else None
+        if notify_peer and conn is not None and not conn.closed and self._loop is not None:
+            target = f"{self._config.local_peer_id}:0"
+            self._loop.create_task(_send_release(conn, target))
+        self._sync_cursor()
+
+    # -- Keep-awake tours (driven by the local API) ---------------------------
+
+    def status(self) -> dict[str, Any]:
+        """A JSON-safe summary for companion apps."""
+        idle_ms = None
+        if self._last_real_input is not None:
+            idle_ms = int((time.monotonic() - self._last_real_input) * 1000)
+        return {
+            "state": self._state.name,
+            "local_peer_id": self._config.local_peer_id,
+            "peers": sorted(self._peer_connections),
+            "controller": self._controller_id,
+            "last_real_input_ms_ago": idle_ms,
+            "touring": self._tour_abort is not None,
+        }
+
+    def _tour_blocker(self) -> str | None:
+        if self._tour_abort is not None:
+            return "tour in progress"
+        if self._state != AppState.ACTIVE_LOCAL:
+            return f"not local ({self._state.name})"
+        if self._local_held.buttons or self._local_held.keys:
+            return "input held"
+        return None
+
+    def _tour_target(self, peer_id: str) -> tuple[str, int, int] | None:
+        """Layout key and entry point at the centre of *peer_id*'s primary monitor."""
+        monitors = self._peer_monitors.get(peer_id)
+        if not monitors:
+            return None
+        idx = next((i for i, m in enumerate(monitors) if m.is_primary), 0)
+        mon = monitors[idx]
+        return f"{peer_id}:{idx}", mon.width // 2, mon.height // 2
+
+    async def tour(self, dwell_ms: int = 600, nudge_px: int = 4) -> dict[str, Any]:
+        """Visit every peer we drive, nudge its cursor, and come home.
+
+        The nudge is injected on the peer with SendInput, which resets its
+        idle timer. Any physical input here aborts the tour immediately.
+        """
+        visited: list[str] = []
+        reason = self._tour_blocker()
+        if reason is not None:
+            return {"visited": visited, "skipped_reason": reason}
+
+        dwell = max(50, min(int(dwell_ms), 5000)) / 1000
+        nudge = max(1, min(int(nudge_px), 50))
+        home = self._capture.cursor_position()
+        abort = self._tour_abort = asyncio.Event()
+        try:
+            for peer_id in list(self._peer_connections):
+                if abort.is_set() or self._state != AppState.ACTIVE_LOCAL:
+                    break
+                target = self._tour_target(peer_id)
+                if target is None:
+                    continue
+                self._initiate_focus_switch(*target, tour=True)
+                if self._state != AppState.ACTIVE_REMOTE:
+                    continue
+                visited.append(peer_id)
+                await self._tour_nudge(abort, nudge, dwell)
+                if self._state == AppState.ACTIVE_REMOTE and self._remote_peer_id == peer_id:
+                    self._return_focus_local(notify_peer=True)
+        finally:
+            if self._state == AppState.ACTIVE_REMOTE:
+                self._return_focus_local(notify_peer=True)  # cancelled mid-visit
+            self._tour_abort = None
+            if home is not None and self._state == AppState.ACTIVE_LOCAL:
+                # Suppression parks the cursor at the screen centre; put it back
+                if self._capture.cursor_position() != home:
+                    self._emulate.warp(*home)
+                self._sync_cursor()
+
+        aborted = abort.is_set()
+        if visited:
+            log.info("Keep-awake tour visited %s%s", ", ".join(visited), " (aborted)" if aborted else "")
+        return {"visited": visited, "skipped_reason": "user input" if aborted else None}
+
+    async def _tour_nudge(self, abort: asyncio.Event, nudge: int, dwell: float) -> None:
+        """Move the peer's cursor out and back, spread across *dwell* seconds."""
+        # SWITCH_FOCUS goes over TCP and the moves over UDP: give the switch
+        # (and the peer's entry warp) a moment to land first.
+        if await _wait_event(abort, min(0.1, dwell / 3)):
+            return
+        for dx in (nudge, -nudge):
+            if self._udp_transport is None or self._state != AppState.ACTIVE_REMOTE:
+                return
+            # Flushed one at a time: queued together they'd coalesce to zero
+            self._udp_transport.queue_event(MouseMove(dx=dx, dy=0))
+            self._udp_transport.flush_now()
+            if await _wait_event(abort, dwell / 2):
+                return
+
+    async def _on_local_request(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Handle one local API request (see net/local_api.py)."""
+        kind = request.get("type")
+        if kind == "status":
+            return {"ok": True, **self.status()}
+        if kind == "tour":
+            try:
+                dwell_ms = int(request.get("dwell_ms", 600))
+                nudge_px = int(request.get("nudge_px", 4))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "dwell_ms and nudge_px must be integers"}
+            return {"ok": True, **await self.tour(dwell_ms, nudge_px)}
+        return {"ok": False, "error": f"unknown request type: {kind}"}
 
     async def _on_switch_focus(self, payload: dict[str, Any]) -> None:
         """Focus handed back to us by a peer we were driving."""
@@ -667,10 +828,26 @@ class App:
         """A connecting peer moved its cursor onto our screen."""
         log.info("Received focus from %s on %s", peer_id, payload.get("target"))
         self._release_injected()  # anything left from a previous visit
+        # A keep-awake tour is a brief visit: put the cursor back afterwards
+        self._tour_restore_pos = self._emulate.cursor_position() if payload.get("tour") else None
         self._state = AppState.CONTROLLED
         self._controller_id = peer_id
         self._controller_conn = conn
         self._enter_at(payload)
+
+    def _on_release_from_controller(self, conn: ControlConnection) -> None:
+        """The controller took focus back without crossing our edge (e.g. a tour ended)."""
+        if self._controller_conn is not conn:
+            return
+        log.info("Focus released by %s", self._controller_id)
+        self._release_injected()
+        self._state = AppState.ACTIVE_LOCAL
+        self._controller_id = None
+        self._controller_conn = None
+        pos, self._tour_restore_pos = self._tour_restore_pos, None
+        if pos is not None:
+            self._emulate.warp(*pos)
+        self._sync_cursor()
 
     def _enter_at(self, payload: dict[str, Any]) -> None:
         """Warp the cursor to a SWITCH_FOCUS entry point."""
@@ -749,6 +926,22 @@ async def _await_hello(conn: ControlConnection, timeout: float = 5.0) -> bool:
             return True
         await asyncio.sleep(0.1)
     return bool(conn.peer_info)
+
+
+async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
+    """Wait up to *timeout* seconds for *event*; True if it was set."""
+    try:
+        await asyncio.wait_for(event.wait(), timeout)
+    except TimeoutError:
+        return False
+    return True
+
+
+async def _send_release(conn: ControlConnection, target: str) -> None:
+    try:
+        await conn.send_switch_focus(target, 0, 0, release=True)
+    except (ConnectionError, OSError):
+        log.debug("Could not send focus release; connection closed")
 
 
 async def _send_clipboard(conn: ControlConnection, text: str) -> None:

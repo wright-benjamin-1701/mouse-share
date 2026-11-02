@@ -7,6 +7,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from mouse_share.net.local_api import DEFAULT_LOCAL_API_PORT
 from mouse_share.net.protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
 
 
@@ -57,6 +58,8 @@ class AppConfig:
     screens: list[ScreenConfig] = field(default_factory=list)
     monitors: list[ScreenConfig] = field(default_factory=list)
     placements: list[PlacementConfig] = field(default_factory=list)
+    # Loopback API for companion apps (mouse-jiggler); 0 disables it
+    local_api_port: int = DEFAULT_LOCAL_API_PORT
 
 
 def default_config_path() -> Path:
@@ -92,6 +95,7 @@ def load_config(path: Path | None = None) -> AppConfig:
         screens=screens,
         monitors=monitors,
         placements=placements,
+        local_api_port=data.get("local_api_port", DEFAULT_LOCAL_API_PORT),
     )
 
 
