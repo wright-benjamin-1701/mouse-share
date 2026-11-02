@@ -12,15 +12,17 @@ the controller.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
+import math
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any
 
-from mouse_share.config import PlacementConfig, load_config, save_config
+from mouse_share.config import PeerConfig, PlacementConfig, load_config, save_config
 from mouse_share.edge.detector import EdgeDetector
 from mouse_share.edge.layout import Edge, ScreenInfo, ScreenLayout, default_offset
 from mouse_share.event.held import HeldInput
@@ -50,6 +52,11 @@ if TYPE_CHECKING:
     from mouse_share.emulate.base import EmulateBackend
 
 log = logging.getLogger(__name__)
+
+# Reconnect backoff for saved peers (seconds)
+RECONNECT_MIN = 2
+RECONNECT_MAX = 30
+CONNECT_TIMEOUT = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +97,11 @@ class App:
         no_detect: bool = False,
         config_path: Path | None = None,
         clipboard: ClipboardBackend | None = None,
+        reconnect: bool = True,
     ) -> None:
         self._config = config
+        self._reconnect = reconnect
+        self._connect_tasks: list[asyncio.Task[None]] = []
         self._config_path = config_path
         self._clipboard = clipboard
         self._capture = capture
@@ -271,11 +281,18 @@ class App:
         self._state = AppState.ACTIVE_LOCAL
         log.info("Ready — local focus active (%s)", self._config.local_peer_id)
 
-        # Connect to a specified peer if provided
-        if connect_host is not None:
-            self._state = AppState.CONNECTING
-            await self._connect_to_peer(connect_host, tcp_port)
-            self._state = AppState.ACTIVE_LOCAL
+        # Connect to the CLI host and every saved peer, retrying in the
+        # background so a peer that's down (or rebooting) is picked up later
+        if connect_host is not None and self._reconnect:
+            self._remember_peer(connect_host)
+        for host, port in self._hosts_to_connect(connect_host):
+            if self._reconnect:
+                self._connect_tasks.append(asyncio.create_task(self._maintain_connection(host, port)))
+            else:
+                try:
+                    await self._connect_to_peer(host, port)
+                except OSError as e:
+                    log.error("Can't connect to %s:%d: %s", host, port, e)
 
         # Run until cancelled
         try:
@@ -288,6 +305,9 @@ class App:
     async def shutdown(self) -> None:
         """Cleanly shut down all subsystems."""
         self._state = AppState.IDLE
+        for task in self._connect_tasks:
+            task.cancel()
+        self._connect_tasks.clear()
         self._capture.stop()
         self._emulate.stop()
 
@@ -322,8 +342,15 @@ class App:
                 y=sc.y,
             ))
 
-    async def _connect_to_peer(self, host: str, port: int = DEFAULT_TCP_PORT) -> None:
-        """Establish a TCP control connection to a peer."""
+    async def _connect_to_peer(
+        self, host: str, port: int = DEFAULT_TCP_PORT,
+    ) -> asyncio.Task[None] | None:
+        """Establish a TCP control connection to a peer.
+
+        Returns the connection's reader task (done when it closes), or
+        ``None`` if the peer never completed the handshake. Raises
+        ``OSError`` if the peer can't be reached.
+        """
         log.info("Connecting to %s:%d...", host, port)
         conn = await connect_to_peer(host, port)
 
@@ -347,7 +374,7 @@ class App:
         if not await _await_hello(conn):
             log.warning("Peer at %s did not send hello in time", host)
             await conn.close()
-            return
+            return None
 
         peer_id = _hostname_of(conn, host)
         log.info("Connected to peer: %s", peer_id)
@@ -378,6 +405,53 @@ class App:
         if offset is not None:
             await conn.send_screen_config(*offset)
         self._sync_cursor()
+        return run_task
+
+    async def _maintain_connection(self, host: str, port: int) -> None:
+        """Keep a connection to *host* up: connect, wait for it to drop, retry.
+
+        Retries back off from RECONNECT_MIN to RECONNECT_MAX seconds while
+        the peer is unreachable, and start over quickly after a connection
+        that worked closes.
+        """
+        delay = RECONNECT_MIN
+        while True:
+            run_task = None
+            try:
+                run_task = await asyncio.wait_for(self._connect_to_peer(host, port), CONNECT_TIMEOUT)
+            except (OSError, TimeoutError) as e:
+                log.info("Can't reach %s:%d (%s); retrying in %ds", host, port, e or type(e).__name__, delay)
+            if run_task is not None:
+                with contextlib.suppress(Exception):
+                    await run_task  # returns when the connection closes
+                delay = RECONNECT_MIN
+                log.info("Lost connection to %s; reconnecting in %ds", host, delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, RECONNECT_MAX)
+
+    def _hosts_to_connect(self, connect_host: str | None) -> list[tuple[str, int]]:
+        """The CLI host (first) plus every saved peer, without duplicates."""
+        hosts: list[tuple[str, int]] = []
+        if connect_host is not None:
+            hosts.append((connect_host, self._config.tcp_port))
+        if self._reconnect:
+            for peer in self._config.peers:
+                if peer.hostname not in (h for h, _ in hosts):
+                    hosts.append((peer.hostname, peer.tcp_port))
+        return hosts
+
+    def _remember_peer(self, host: str) -> None:
+        """Save *host* so later runs reconnect to it without --connect."""
+        if any(p.hostname == host for p in self._config.peers):
+            return
+        peers = [*self._config.peers, PeerConfig(peer_id=host, hostname=host, tcp_port=self._config.tcp_port)]
+        self._config = dataclasses.replace(self._config, peers=peers)
+        try:
+            on_disk = load_config(self._config_path)
+            save_config(dataclasses.replace(on_disk, peers=peers), self._config_path)
+            log.info("Saved %s; it will be reconnected automatically on startup", host)
+        except (OSError, ValueError, TypeError):
+            log.warning("Could not save peer %s to config", host, exc_info=True)
 
     def _on_outbound_closed(self, peer_id: str, conn: ControlConnection) -> None:
         """A peer we connected to went away: drop its screens."""
@@ -740,11 +814,20 @@ class App:
         mon = monitors[idx]
         return f"{peer_id}:{idx}", mon.width // 2, mon.height // 2
 
-    async def tour(self, dwell_ms: int = 600, nudge_px: int = 4) -> dict[str, Any]:
-        """Visit every peer we drive, nudge its cursor, and come home.
+    async def tour(
+        self,
+        dwell_ms: int = 600,
+        nudge_px: int = 4,
+        *,
+        pattern: str = "nudge",
+        radius_px: int = 30,
+    ) -> dict[str, Any]:
+        """Visit every peer we drive, move its cursor, and come home.
 
-        The nudge is injected on the peer with SendInput, which resets its
-        idle timer. Any physical input here aborts the tour immediately.
+        *pattern* ``"nudge"`` moves out by *nudge_px* and back; ``"circle"``
+        traces a visible circle of *radius_px*. The moves are injected on the
+        peer as real input, which resets its idle timer. Any physical input
+        here aborts the tour immediately.
         """
         visited: list[str] = []
         reason = self._tour_blocker()
@@ -752,7 +835,11 @@ class App:
             return {"visited": visited, "skipped_reason": reason}
 
         dwell = max(50, min(int(dwell_ms), 5000)) / 1000
-        nudge = max(1, min(int(nudge_px), 50))
+        if pattern == "circle":
+            moves = circle_deltas(max(2, min(int(radius_px), 400)))
+        else:
+            nudge = max(1, min(int(nudge_px), 50))
+            moves = [(nudge, 0), (-nudge, 0)]
         home = self._capture.cursor_position()
         abort = self._tour_abort = asyncio.Event()
         try:
@@ -766,7 +853,7 @@ class App:
                 if self._state != AppState.ACTIVE_REMOTE:
                     continue
                 visited.append(peer_id)
-                await self._tour_nudge(abort, nudge, dwell)
+                await self._tour_moves(abort, moves, dwell)
                 if self._state == AppState.ACTIVE_REMOTE and self._remote_peer_id == peer_id:
                     self._return_focus_local(notify_peer=True)
         finally:
@@ -784,19 +871,20 @@ class App:
             log.info("Keep-awake tour visited %s%s", ", ".join(visited), " (aborted)" if aborted else "")
         return {"visited": visited, "skipped_reason": "user input" if aborted else None}
 
-    async def _tour_nudge(self, abort: asyncio.Event, nudge: int, dwell: float) -> None:
-        """Move the peer's cursor out and back, spread across *dwell* seconds."""
+    async def _tour_moves(self, abort: asyncio.Event, moves: list[tuple[int, int]], dwell: float) -> None:
+        """Send *moves* to the peer one at a time, spread across *dwell* seconds."""
         # SWITCH_FOCUS goes over TCP and the moves over UDP: give the switch
         # (and the peer's entry warp) a moment to land first.
         if await _wait_event(abort, min(0.1, dwell / 3)):
             return
-        for dx in (nudge, -nudge):
+        step = dwell / len(moves)
+        for dx, dy in moves:
             if self._udp_transport is None or self._state != AppState.ACTIVE_REMOTE:
                 return
-            # Flushed one at a time: queued together they'd coalesce to zero
-            self._udp_transport.queue_event(MouseMove(dx=dx, dy=0))
+            # Flushed one at a time: queued together they'd coalesce
+            self._udp_transport.queue_event(MouseMove(dx=dx, dy=dy))
             self._udp_transport.flush_now()
-            if await _wait_event(abort, dwell / 2):
+            if await _wait_event(abort, step):
                 return
 
     async def _on_local_request(self, request: dict[str, Any]) -> dict[str, Any]:
@@ -805,12 +893,22 @@ class App:
         if kind == "status":
             return {"ok": True, **self.status()}
         if kind == "tour":
+            pattern = request.get("pattern", "nudge")
+            if pattern not in ("nudge", "circle"):
+                return {"ok": False, "error": "pattern must be 'nudge' or 'circle'"}
             try:
                 dwell_ms = int(request.get("dwell_ms", 600))
                 nudge_px = int(request.get("nudge_px", 4))
+                radius_px = int(request.get("radius_px", 30))
             except (TypeError, ValueError):
-                return {"ok": False, "error": "dwell_ms and nudge_px must be integers"}
-            return {"ok": True, **await self.tour(dwell_ms, nudge_px)}
+                return {"ok": False, "error": "dwell_ms, nudge_px and radius_px must be integers"}
+            return {"ok": True, **await self.tour(dwell_ms, nudge_px, pattern=pattern, radius_px=radius_px)}
+        if kind == "sync":
+            # A companion app moved the cursor with injected input, which
+            # our hook ignores: re-read the real position
+            if self._state == AppState.ACTIVE_LOCAL:
+                self._sync_cursor()
+            return {"ok": True}
         return {"ok": False, "error": f"unknown request type: {kind}"}
 
     async def _on_switch_focus(self, payload: dict[str, Any]) -> None:
@@ -926,6 +1024,19 @@ async def _await_hello(conn: ControlConnection, timeout: float = 5.0) -> bool:
             return True
         await asyncio.sleep(0.1)
     return bool(conn.peer_info)
+
+
+def circle_deltas(radius: int, steps: int = 16) -> list[tuple[int, int]]:
+    """Relative moves: out to *radius*, once around a circle, back to the start.
+
+    Built from integer points on the circle, so the moves sum to exactly zero.
+    """
+    points = [
+        (round(radius * math.cos(2 * math.pi * k / steps)), round(radius * math.sin(2 * math.pi * k / steps)))
+        for k in range(steps + 1)
+    ]
+    path = [(0, 0), *points, (0, 0)]
+    return [(x1 - x0, y1 - y0) for (x0, y0), (x1, y1) in zip(path, path[1:], strict=False)]
 
 
 async def _wait_event(event: asyncio.Event, timeout: float) -> bool:

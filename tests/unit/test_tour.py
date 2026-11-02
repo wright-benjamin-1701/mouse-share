@@ -163,3 +163,44 @@ class TestControlledRelease:
         app._on_focus_from_controller(conn, "pc", {"target": "remote:0"})
         app._on_release_from_controller(MagicMock())
         assert app.state == AppState.CONTROLLED
+
+
+class TestCirclePattern:
+    def test_circle_deltas_close_exactly(self) -> None:
+        from mouse_share.app import circle_deltas
+
+        moves = circle_deltas(30)
+        assert sum(dx for dx, _ in moves) == 0
+        assert sum(dy for _, dy in moves) == 0
+        xs = [0]
+        for dx, _ in moves:
+            xs.append(xs[-1] + dx)
+        assert max(xs) == 30 and min(xs) == -30  # visibly large
+
+    async def test_tour_sends_circle_to_peer(self) -> None:
+        app, capture, emulate, conn = _controller()
+        result = await app.tour(dwell_ms=100, pattern="circle", radius_px=20)
+        moves = _udp_moves(app._udp_transport)
+        assert result["visited"] == ["remote"]
+        assert len(moves) > 10
+        assert sum(m.dx for m in moves) == 0 and sum(m.dy for m in moves) == 0
+
+    async def test_circle_aborts_mid_way(self) -> None:
+        app, capture, emulate, conn = _controller()
+
+        async def user_moves() -> None:
+            await asyncio.sleep(0.3)
+            app._handle_captured_event(MouseMove(dx=5, dy=0))
+
+        asyncio.create_task(user_moves())
+        result = await app.tour(dwell_ms=2000, pattern="circle")
+        assert result["skipped_reason"] == "user input"
+        assert 0 < len(_udp_moves(app._udp_transport)) < 18
+
+    async def test_request_validation_and_sync(self) -> None:
+        app, capture, emulate, conn = _controller()
+        bad = await app._on_local_request({"type": "tour", "pattern": "zigzag"})
+        assert bad["ok"] is False
+        capture.position = (500, 600)
+        assert await app._on_local_request({"type": "sync"}) == {"ok": True}
+        assert (app._edge_detector.x, app._edge_detector.y) == (500, 600)

@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import logging.handlers
 import platform
 import signal
 import sys
@@ -14,8 +15,9 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from mouse_share import autostart
 from mouse_share.app import App
-from mouse_share.config import load_config
+from mouse_share.config import default_config_path, load_config, save_config
 from mouse_share.net.local_api import DEFAULT_LOCAL_API_PORT
 from mouse_share.net.protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
 from mouse_share.platform import create_capture_backend, create_emulate_backend
@@ -82,20 +84,72 @@ def main() -> int:
         help="Don't share copied text with peers",
     )
     parser.add_argument(
+        "--no-reconnect",
+        action="store_true",
+        help="Connect once to --connect only: don't save it or retry, and skip saved peers",
+    )
+    parser.add_argument(
+        "--forget",
+        metavar="HOST",
+        help="Remove HOST from the saved peers that are reconnected on startup, then exit",
+    )
+    parser.add_argument(
+        "--install-autostart",
+        action="store_true",
+        help="Start mouse-share (no console) at Windows sign-in with the other options given, then exit",
+    )
+    parser.add_argument(
+        "--uninstall-autostart",
+        action="store_true",
+        help="Remove the sign-in entry, then exit",
+    )
+    parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         help="Enable verbose logging",
     )
     args = parser.parse_args()
 
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:  # None when started without a console
+        handlers.append(logging.StreamHandler())
+    else:
+        log_file = default_config_path().with_name("mouse-share.log")
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(logging.handlers.RotatingFileHandler(
+            log_file, maxBytes=1024 * 1024, backupCount=2, encoding="utf-8",
+        ))
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)-5s %(name)s: %(message)s",
+        handlers=handlers,
     )
 
     # Load config, then override with CLI args
     config_path = Path(args.config) if args.config else None
     config = load_config(config_path)
+
+    if args.forget:
+        kept = [p for p in config.peers if p.hostname != args.forget]
+        if len(kept) == len(config.peers):
+            print(f"{args.forget} is not a saved peer")
+            return 1
+        save_config(dataclasses.replace(config, peers=kept), config_path)
+        print(f"Forgot {args.forget}")
+        return 0
+
+    if args.install_autostart or args.uninstall_autostart:
+        if args.uninstall_autostart:
+            autostart.disable()
+            print("Autostart removed.")
+        else:
+            passthrough = [a for a in sys.argv[1:] if a != "--install-autostart"]
+            print(f"Autostart enabled: {autostart.enable(passthrough)}")
+        return 0
+
+    if not autostart.acquire_single_instance():
+        logging.error("mouse-share is already running; close it first")
+        return 1
 
     config = dataclasses.replace(
         config,
@@ -120,6 +174,7 @@ def main() -> int:
             no_detect=args.no_detect,
             config_path=config_path,
             clipboard=clipboard,
+            reconnect=not args.no_reconnect,
         )
 
     # The clipboard and the window both need Qt, which must own the main thread
