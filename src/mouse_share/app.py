@@ -998,10 +998,15 @@ class App:
 
     def _on_remote_events(self, events: list[InputEvent]) -> None:
         """Handle events received from the remote peer via UDP."""
+        if self._state != AppState.CONTROLLED:
+            # In-flight events after a hand-back would be injected here, then
+            # captured again as local input and bounce focus straight back.
+            log.debug("Dropping %d remote event(s) while %s", len(events), self._state.name)
+            return
         for event in events:
             self._emulate.inject(event)
             self._injected_held.update(event)
-            if self._state == AppState.CONTROLLED and isinstance(event, MouseMove):
+            if isinstance(event, MouseMove):
                 self._check_return_to_controller(event)
 
     def _release_injected(self) -> None:

@@ -175,6 +175,7 @@ class TestRemoteEvents:
     def test_remote_events_injected(self) -> None:
         """Events from UDP are injected via emulate backend."""
         app, capture, emulate = _make_app()
+        app._state = AppState.CONTROLLED
         events = [
             MouseMove(dx=5, dy=10),
             MouseButton(button=MouseButtonCode.LEFT, pressed=True),
@@ -361,6 +362,32 @@ class TestControlledReturn:
         assert app.state == AppState.ACTIVE_LOCAL
         assert app._controller_conn is None
         conn.send_switch_focus.assert_awaited_once_with("pc:0", 3439, 720)
+
+    @pytest.mark.asyncio
+    async def test_stale_remote_events_ignored_after_handback(self) -> None:
+        """In-flight events must not be injected after focus has been handed back."""
+        app, capture, emulate = self._controlled_app()
+        app._loop = asyncio.get_running_loop()
+        conn = MagicMock()
+        conn.send_switch_focus = AsyncMock()
+
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "linux:0", "entry_x": 0, "entry_y": 700},
+        )
+        emulate.position = (0, 720)
+        app._on_remote_events([MouseMove(dx=-60, dy=20)])
+        await asyncio.sleep(0)
+
+        assert app.state == AppState.ACTIVE_LOCAL
+        conn.send_switch_focus.assert_awaited_once()
+
+        emulate.events.clear()
+        app._on_remote_events([MouseMove(dx=-60, dy=20)])
+        await asyncio.sleep(0)
+
+        assert emulate.events == []
+        assert app.state == AppState.ACTIVE_LOCAL
+        conn.send_switch_focus.assert_awaited_once()
 
     def test_no_return_when_not_controlled(self) -> None:
         app, capture, emulate = self._controlled_app()

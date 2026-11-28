@@ -22,4 +22,7 @@ the next edge push is no longer at the peer's boundary.
 - Also resync the controller's edge detector from the real OS cursor on every
   local move, so any remaining drift (warps, clamping, DPI, queued events)
   cannot leave the detector away from the actual edge.
+- Drop UDP input events unless this machine is currently CONTROLLED; events
+  still in flight after a hand-back were being injected and re-captured as
+  local input, bouncing focus back and causing the eventual stuck state.
 - Run unit tests, lint, and type checking.
