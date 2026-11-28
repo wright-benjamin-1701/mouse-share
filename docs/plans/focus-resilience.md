@@ -27,6 +27,10 @@ whether the arrangement, a missing connection, or held input was responsible.
 - Stop processing a UDP batch as soon as an event in it hands focus back. The
   remaining injected events were being re-captured as fresh local input and
   immediately re-crossing the edge.
+- Ignore capture entirely on the controlled machine, with a short grace period
+  after handback. X11 cannot distinguish XTest-injected motion from real mouse
+  motion, so late injected events must not be reinterpreted as local input
+  during rapid back-and-forth switching. The escape hotkey still fires.
 - Add explicit `return_focus` and `release` intents to SWITCH_FOCUS and dispatch
   on the payload on both inbound and outbound connections.
 - Send a focus release to the peer from `_force_local_focus()`.
