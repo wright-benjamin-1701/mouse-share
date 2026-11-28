@@ -22,7 +22,15 @@ the next edge push is no longer at the peer's boundary.
 - Also resync the controller's edge detector from the real OS cursor on every
   local move, so any remaining drift (warps, clamping, DPI, queued events)
   cannot leave the detector away from the actual edge.
-- Drop UDP input events unless this machine is currently CONTROLLED; events
-  still in flight after a hand-back were being injected and re-captured as
-  local input, bouncing focus back and causing the eventual stuck state.
+- Tag UDP batches with the focus session that sent them; drop packets from an
+  old session instead of dropping all packets while not CONTROLLED. Late input
+  from a previous visit was being injected and re-captured as local input,
+  bouncing focus back and eventually leaving a machine stuck.
+- Give SWITCH_FOCUS an explicit intent (`return_focus` / `release`) and session,
+  so both ends interpret it identically even if both machines connected to
+  each other.
+- Notify the peer on the Escape hotkey; previously only the local side stopped
+  driving, leaving the peer stuck in CONTROLLED.
+- Log an INFO `Edge did not jump:` line once per edge/reason, explaining
+  missing neighbours, local neighbours, missing connections and held buttons.
 - Run unit tests, lint, and type checking.

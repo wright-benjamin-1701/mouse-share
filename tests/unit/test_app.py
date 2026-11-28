@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
 
@@ -185,6 +186,48 @@ class TestRemoteEvents:
         assert emulate.events[0] == events[0]
         assert emulate.events[1] == events[1]
 
+    def test_events_from_stale_focus_session_dropped(self) -> None:
+        """A late packet from the previous focus session must not move the cursor."""
+        app, capture, emulate = _make_app()
+        app._state = AppState.CONTROLLED
+        app._incoming_session = 7
+
+        app._on_remote_events([MouseMove(dx=5, dy=0)], session=6)
+        assert emulate.events == []
+
+        app._on_remote_events([MouseMove(dx=5, dy=0)], session=7)
+        assert emulate.events == [MouseMove(dx=5, dy=0)]
+
+
+class TestEdgeDiagnostics:
+    def test_no_jump_explains_missing_neighbour(self, caplog: pytest.LogCaptureFixture) -> None:
+        app, capture, emulate = _make_app()
+        app._state = AppState.ACTIVE_LOCAL
+        app._local_monitors = app._detect_local_monitors()
+        app._setup_layout()
+        app._rebuild_edge_detector()
+        capture.position = (1919, 540)
+
+        with caplog.at_level(logging.INFO, logger="mouse_share.app"):
+            app._handle_captured_event(MouseMove(dx=10, dy=0))
+
+        assert "no monitor touches the right edge" in caplog.text
+        assert "test-local:0" in caplog.text
+
+    def test_no_jump_explains_missing_connection(self, caplog: pytest.LogCaptureFixture) -> None:
+        app, capture, emulate = _make_app()
+        app._state = AppState.ACTIVE_LOCAL
+        app._local_monitors = app._detect_local_monitors()
+        app._setup_layout()
+        app._rebuild_edge_detector()
+        app._place_peer("remote", [MonitorInfo("R", 0, 0, 1920, 1080, True)], Edge.RIGHT)
+        capture.position = (1919, 540)
+
+        with caplog.at_level(logging.INFO, logger="mouse_share.app"):
+            app._handle_captured_event(MouseMove(dx=10, dy=0))
+
+        assert "no active connection to peer remote" in caplog.text
+
 
 class TestFocusSwitch:
     @pytest.mark.asyncio
@@ -253,7 +296,8 @@ class TestFocusSwitch:
         app._on_capture_event(MouseMove(dx=10, dy=0))
         await asyncio.sleep(0.01)
 
-        conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.args == ("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.kwargs["session"] == app._outgoing_session
 
     @pytest.mark.asyncio
     async def test_local_edge_detection_resyncs_from_os_cursor(self) -> None:
@@ -276,7 +320,8 @@ class TestFocusSwitch:
         await asyncio.sleep(0)
 
         assert app.state == AppState.ACTIVE_REMOTE
-        conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.args == ("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.kwargs["session"] == app._outgoing_session
 
     @pytest.mark.asyncio
     async def test_crossing_switches_to_connected_peer(self) -> None:
@@ -302,7 +347,8 @@ class TestFocusSwitch:
         assert app.state == AppState.ACTIVE_REMOTE
         assert app._remote_peer_id == "remote"
         assert capture.suppressing
-        conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.args == ("remote:0", 0, 540)
+        assert conn.send_switch_focus.await_args.kwargs["session"] == app._outgoing_session
 
     def test_initiate_focus_switch_no_connection(self) -> None:
         """Focus switch to unconnected peer is a no-op."""
@@ -361,7 +407,9 @@ class TestControlledReturn:
 
         assert app.state == AppState.ACTIVE_LOCAL
         assert app._controller_conn is None
-        conn.send_switch_focus.assert_awaited_once_with("pc:0", 3439, 720)
+        conn.send_switch_focus.assert_awaited_once_with(
+            "pc:0", 3439, 720, return_focus=True, session=0,
+        )
 
     @pytest.mark.asyncio
     async def test_stale_remote_events_ignored_after_handback(self) -> None:
@@ -388,6 +436,39 @@ class TestControlledReturn:
         assert emulate.events == []
         assert app.state == AppState.ACTIVE_LOCAL
         conn.send_switch_focus.assert_awaited_once()
+
+    def test_no_return_explains_edge_without_controller(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        app, capture, emulate = self._controlled_app()
+        conn = MagicMock()
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "linux:0", "entry_x": 0, "entry_y": 700},
+        )
+        emulate.position = (3439, 700)
+
+        with caplog.at_level(logging.INFO, logger="mouse_share.app"):
+            app._on_remote_events([MouseMove(dx=10, dy=0)])
+
+        assert app.state == AppState.CONTROLLED
+        assert "no monitor touches the right edge" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_release_on_other_connection_clears_controller(self) -> None:
+        """Escape/release must work even if duplicate TCP links are open."""
+        app, capture, emulate = self._controlled_app()
+        app._loop = asyncio.get_running_loop()
+        first = MagicMock()
+        first.send_switch_focus = AsyncMock()
+        second = MagicMock()
+
+        app._on_focus_from_controller(
+            first, "pc", {"target": "linux:0", "entry_x": 0, "entry_y": 700},
+        )
+        await app._on_switch_from_peer(second, {"release": True, "session": 0})
+
+        assert app.state == AppState.ACTIVE_LOCAL
+        assert app._controller_conn is None
 
     def test_no_return_when_not_controlled(self) -> None:
         app, capture, emulate = self._controlled_app()
@@ -695,6 +776,27 @@ class TestEscapeHotkey:
         app._force_local_focus()
 
         assert (app._edge_detector.x, app._edge_detector.y) == (300, 400)
+
+    @pytest.mark.asyncio
+    async def test_force_local_releases_peer(self) -> None:
+        """Escape must tell the peer it is no longer being driven."""
+        app, capture, emulate = _make_app()
+        app._loop = asyncio.get_running_loop()
+        app._state = AppState.ACTIVE_REMOTE
+        app._remote_peer_id = "remote"
+        app._outgoing_session = 5
+        conn = MagicMock()
+        conn.closed = False
+        conn.send_switch_focus = AsyncMock()
+        app._peer_connections["remote"] = conn
+
+        app._force_local_focus()
+        await asyncio.sleep(0)
+
+        conn.send_switch_focus.assert_awaited_once_with(
+            "test-local:0", 0, 0, release=True, session=5,
+        )
+        assert app._outgoing_session == 0
 
     def test_force_local_noop_when_already_local(self) -> None:
         """Escape hotkey is a no-op when not in ACTIVE_REMOTE."""

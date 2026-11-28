@@ -6,6 +6,7 @@ from mouse_share.event.codec import (
     MAX_EVENTS_PER_BATCH,
     PROTOCOL_VERSION,
     decode_batch,
+    decode_datagram,
     encode_batch,
 )
 from mouse_share.event.types import (
@@ -100,7 +101,7 @@ class TestEncodeDecodeBatch:
     def test_unknown_event_tag_raises(self) -> None:
         events = [KeyPress(scancode=0x04)]
         data = bytearray(encode_batch(events))
-        data[4] = 0xFF  # corrupt the event type tag
+        data[8] = 0xFF  # corrupt the event type tag
         with pytest.raises(ValueError, match="Unknown event type tag"):
             decode_batch(bytes(data))
 
@@ -108,5 +109,11 @@ class TestEncodeDecodeBatch:
         """At 1000Hz mouse + 8ms flush: ~8 mouse moves per packet."""
         events = [MouseMove(dx=i, dy=-i) for i in range(8)]
         data = encode_batch(events)
-        # Header(4) + 8 * MouseMove(5) = 44 bytes
-        assert len(data) == 44
+        # Header(8) + 8 * MouseMove(5) = 48 bytes
+        assert len(data) == 48
+
+    def test_focus_session_round_trip(self) -> None:
+        data = encode_batch([MouseMove(dx=1, dy=2)], session=7)
+        version, flags, session, decoded = decode_datagram(data)
+        assert (version, flags, session) == (PROTOCOL_VERSION, 0, 7)
+        assert decoded == [MouseMove(dx=1, dy=2)]

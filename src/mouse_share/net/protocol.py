@@ -11,7 +11,7 @@ import struct
 from enum import StrEnum
 from typing import Any
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 DEFAULT_UDP_PORT = 24801
 DEFAULT_TCP_PORT = 24800
 

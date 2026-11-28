@@ -20,7 +20,7 @@ import math
 import time
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mouse_share.config import PeerConfig, PlacementConfig, load_config, save_config
 from mouse_share.edge.detector import EdgeDetector
@@ -141,6 +141,11 @@ class App:
         # Events captured before a focus transition are stale once the cursor
         # has been warped; dropping them keeps the edge detector in sync.
         self._capture_epoch = 0
+        # UDP batches are tagged with the focus session they belong to. Old
+        # sessions are discarded even if they arrive after a state change.
+        self._outgoing_session = 0
+        self._incoming_session = 0
+        self._last_edge_reason: tuple[str, str, str] | None = None
 
         # The peer currently driving us (CONTROLLED state), if any
         self._controller_id: str | None = None
@@ -360,8 +365,12 @@ class App:
         # Exchange hellos with monitor info
         await conn.send_hello(self._local_monitors)
 
-        # Register handlers; the peer id is only known once its hello arrives
-        conn.on(ControlMessageType.SWITCH_FOCUS, self._on_switch_focus)
+        # Dispatch on the message's intent, not on which TCP connection it
+        # arrived on: both machines may have connected to each other.
+        conn.on(
+            ControlMessageType.SWITCH_FOCUS,
+            lambda payload: self._on_switch_from_peer(conn, payload),
+        )
         self._handle_clipboard(conn, host)
 
         async def on_screen_config(payload: dict[str, Any]) -> None:
@@ -630,16 +639,10 @@ class App:
         log.info("Inbound control connection from %s", peer)
         await conn.send_hello(self._local_monitors)
 
-        async def on_switch_focus(payload: dict[str, Any]) -> None:
-            if payload.get("release"):
-                self._on_release_from_controller(conn)
-                return
-            # The hello precedes SWITCH_FOCUS on the stream, so peer_info is set
-            self._on_focus_from_controller(
-                conn, str(conn.peer_info.get("hostname", peer)), payload,
-            )
-
-        conn.on(ControlMessageType.SWITCH_FOCUS, on_switch_focus)
+        conn.on(
+            ControlMessageType.SWITCH_FOCUS,
+            lambda payload: self._on_switch_from_peer(conn, payload),
+        )
         self._handle_clipboard(conn, peer)
 
         async def on_screen_config(payload: dict[str, Any]) -> None:
@@ -670,6 +673,7 @@ class App:
                 self._unplace_peer(peer_id)
             if self._controller_conn is conn:
                 self._advance_capture_epoch()
+                self._incoming_session = 0
                 self._release_injected()  # its releases will never arrive now
                 self._state = AppState.ACTIVE_LOCAL
                 self._controller_id = None
@@ -690,13 +694,21 @@ class App:
             return
         log.warning("Escape hotkey pressed — forcing local focus")
         self._advance_capture_epoch()
+        session = self._outgoing_session
         # The hotkey's own Ctrl+Alt already went to the peer; release them
         # (and anything else held) there before we stop sending.
         releases = self._sent_held.release_events()
-        if releases and self._udp_transport is not None:
+        if self._udp_transport is not None:
+            self._udp_transport.set_focus_session(session)
             for release in releases:
                 self._udp_transport.queue_event(release)
             self._udp_transport.flush_now()
+            self._udp_transport.set_focus_session(0)
+        conn = self._peer_connections.get(self._remote_peer_id or "") if self._remote_peer_id else None
+        if conn is not None and not conn.closed and self._loop is not None:
+            target = f"{self._config.local_peer_id}:0"
+            self._loop.create_task(_send_release(conn, target, session))
+        self._outgoing_session = 0
         self._state = AppState.ACTIVE_LOCAL
         self._remote_peer_id = None
         self._capture.set_suppressing(False)
@@ -743,15 +755,57 @@ class App:
                 else:
                     crossing = self._edge_detector.update(event.dx, event.dy)
                 if crossing is not None and self._local_held.buttons:
-                    # Mid-drag: the drag can't follow to another machine, and
-                    # its release would land there, leaving ours held down.
-                    log.debug("Not crossing while %s held", sorted(self._local_held.buttons))
+                    self._explain_no_jump(
+                        f"mouse button(s) {sorted(self._local_held.buttons)} are held; "
+                        "the drag must finish here",
+                        crossing.target_peer_id,
+                    )
                 elif crossing is not None:
-                    self._initiate_focus_switch(crossing.target_peer_id, crossing.entry_x, crossing.entry_y)
+                    self._initiate_focus_switch(
+                        crossing.target_peer_id, crossing.entry_x, crossing.entry_y,
+                    )
+                else:
+                    self._explain_no_jump()
 
         elif self._state == AppState.ACTIVE_REMOTE and self._udp_transport is not None:
             self._sent_held.update(event)
             self._udp_transport.queue_event(event)
+
+    def _explain_no_jump(
+        self, why: str | None = None, target_peer_id: str | None = None,
+    ) -> None:
+        """Log once per edge/reason why an outward push stayed on this machine."""
+        detector = self._edge_detector
+        if detector is None or detector.last_edge is None:
+            self._last_edge_reason = None
+            return
+        screen_id, edge, x, y = detector.last_edge
+        if why is None:
+            screen = self._layout.get_screen(screen_id)
+            adjacent = self._layout.get_adjacent(screen_id, edge) if screen else None
+            if screen is None:
+                why = f"{screen_id} is not in the current layout"
+            elif adjacent is None:
+                why = f"no monitor touches the {edge.value} edge of {screen_id} in the arrangement"
+            elif _peer_of(adjacent.peer_id) == self._config.local_peer_id:
+                why = f"the neighbour {adjacent.peer_id} is another local monitor"
+            elif (
+                _peer_of(adjacent.peer_id) != self._controller_id
+                and _peer_of(adjacent.peer_id) not in self._peer_connections
+            ):
+                why = f"no active connection to peer {_peer_of(adjacent.peer_id)}"
+            else:
+                why = "the cursor did not reach the shared edge pixel"
+        elif target_peer_id is not None:
+            why = f"would jump to {target_peer_id}, but {why}"
+        key = (screen_id, edge.value, why)
+        if key == self._last_edge_reason:
+            return
+        self._last_edge_reason = key
+        log.info(
+            "Edge did not jump: pushed %s edge of %s at (%d,%d) — %s",
+            edge.value, screen_id, x, y, why,
+        )
 
     def _initiate_focus_switch(
         self, target_screen_id: str, entry_x: int, entry_y: int, *, tour: bool = False,
@@ -765,9 +819,13 @@ class App:
         conn = self._peer_connections.get(peer_id)
         if conn is None:
             # e.g. our own mouse pushing toward a controller we don't drive
-            log.debug("No outbound connection to %s for focus switch", peer_id)
+            log.info("Edge did not jump: no active connection to peer %s", peer_id)
             return
 
+        session = conn.begin_focus()
+        self._outgoing_session = session
+        if self._udp_transport is not None:
+            self._udp_transport.set_focus_session(session)
         self._advance_capture_epoch()
         self._state = AppState.ACTIVE_REMOTE
         self._remote_peer_id = peer_id
@@ -781,25 +839,35 @@ class App:
 
         # Send SWITCH_FOCUS over TCP (fire-and-forget from sync context)
         if self._loop is not None:
-            extra = {"tour": True} if tour else {}
-            self._loop.create_task(conn.send_switch_focus(target_screen_id, entry_x, entry_y, **extra))
+            if tour:
+                self._loop.create_task(conn.send_switch_focus(
+                    target_screen_id, entry_x, entry_y, tour=True, session=session,
+                ))
+            else:
+                self._loop.create_task(conn.send_switch_focus(
+                    target_screen_id, entry_x, entry_y, session=session,
+                ))
 
     def _return_focus_local(self, *, notify_peer: bool) -> None:
         """Take focus back from the peer we're driving, without an edge crossing."""
         self._advance_capture_epoch()
         peer_id = self._remote_peer_id
+        session = self._outgoing_session
         releases = self._sent_held.release_events()
         if self._udp_transport is not None:
+            self._udp_transport.set_focus_session(session)
             for release in releases:
                 self._udp_transport.queue_event(release)
             self._udp_transport.flush_now()
+            self._udp_transport.set_focus_session(0)
+        self._outgoing_session = 0
         self._state = AppState.ACTIVE_LOCAL
         self._remote_peer_id = None
         self._capture.set_suppressing(False)
         conn = self._peer_connections.get(peer_id) if peer_id is not None else None
         if notify_peer and conn is not None and not conn.closed and self._loop is not None:
             target = f"{self._config.local_peer_id}:0"
-            self._loop.create_task(_send_release(conn, target))
+            self._loop.create_task(_send_release(conn, target, session))
         self._sync_cursor()
 
     # -- Keep-awake tours (driven by the local API) ---------------------------
@@ -872,7 +940,7 @@ class App:
                 if target is None:
                     continue
                 self._initiate_focus_switch(*target, tour=True)
-                if self._state != AppState.ACTIVE_REMOTE:
+                if cast(AppState, self._state) != AppState.ACTIVE_REMOTE:
                     continue
                 visited.append(peer_id)
                 await self._tour_moves(abort, moves, dwell)
@@ -933,9 +1001,32 @@ class App:
             return {"ok": True}
         return {"ok": False, "error": f"unknown request type: {kind}"}
 
+    async def _on_switch_from_peer(self, conn: ControlConnection, payload: dict[str, Any]) -> None:
+        """Apply a SWITCH_FOCUS message by its intent, not its connection."""
+        if payload.get("return_focus"):
+            await self._on_switch_focus(payload)
+            return
+        if payload.get("release"):
+            if self._state == AppState.CONTROLLED:
+                self._on_release_from_controller(conn)
+            else:
+                log.debug("Ignoring focus release while %s", self._state.name)
+            return
+        self._on_focus_from_controller(conn, _hostname_of(conn, conn.peername), payload)
+
     async def _on_switch_focus(self, payload: dict[str, Any]) -> None:
         """Focus handed back to us by a peer we were driving."""
+        session = _session_of(payload)
+        if self._outgoing_session and session and session != self._outgoing_session:
+            log.warning(
+                "Ignoring stale focus return (session %d, expected %d)",
+                session, self._outgoing_session,
+            )
+            return
         log.info("Focus returned on %s", payload.get("target"))
+        self._outgoing_session = 0
+        if self._udp_transport is not None:
+            self._udp_transport.set_focus_session(0)
         self._state = AppState.ACTIVE_LOCAL
         self._remote_peer_id = None
         self._capture.set_suppressing(False)
@@ -947,7 +1038,13 @@ class App:
         self, conn: ControlConnection, peer_id: str, payload: dict[str, Any],
     ) -> None:
         """A connecting peer moved its cursor onto our screen."""
-        log.info("Received focus from %s on %s", peer_id, payload.get("target"))
+        log.info(
+            "Received focus from %s on %s (session %s)",
+            peer_id, payload.get("target"), payload.get("session", 0),
+        )
+        self._incoming_session = _session_of(payload)
+        if self._udp_transport is not None:
+            self._udp_transport.set_focus_session(0)
         self._release_injected()  # anything left from a previous visit
         # A keep-awake tour is a brief visit: put the cursor back afterwards
         self._tour_restore_pos = self._emulate.cursor_position() if payload.get("tour") else None
@@ -960,8 +1057,12 @@ class App:
     def _on_release_from_controller(self, conn: ControlConnection) -> None:
         """The controller took focus back without crossing our edge (e.g. a tour ended)."""
         if self._controller_conn is not conn:
-            return
+            log.info(
+                "Focus release arrived on a different connection; clearing controller %s",
+                self._controller_id,
+            )
         log.info("Focus released by %s", self._controller_id)
+        self._incoming_session = 0
         self._release_injected()
         self._state = AppState.ACTIVE_LOCAL
         self._controller_id = None
@@ -996,12 +1097,20 @@ class App:
             return None
         return self._local_monitors[int(idx)]
 
-    def _on_remote_events(self, events: list[InputEvent]) -> None:
+    def _on_remote_events(self, events: list[InputEvent], session: int | None = None) -> None:
         """Handle events received from the remote peer via UDP."""
+        if session is None:
+            session = self._udp_transport.received_session if self._udp_transport is not None else 0
         if self._state != AppState.CONTROLLED:
-            # In-flight events after a hand-back would be injected here, then
-            # captured again as local input and bounce focus straight back.
+            # Injecting late packets after a hand-back makes them reappear as
+            # local input, which can immediately bounce focus back.
             log.debug("Dropping %d remote event(s) while %s", len(events), self._state.name)
+            return
+        if self._incoming_session and session != self._incoming_session:
+            log.debug(
+                "Dropping %d remote event(s) from stale focus session %d (expected %d)",
+                len(events), session, self._incoming_session,
+            )
             return
         for event in events:
             self._emulate.inject(event)
@@ -1019,6 +1128,10 @@ class App:
         if self._edge_detector is None or self._controller_conn is None:
             return
         if self._injected_held.buttons:
+            self._explain_no_jump(
+                f"mouse button(s) {sorted(self._injected_held.buttons)} are held; "
+                "the drag must finish here",
+            )
             return  # mid-drag: keep the drag (and its release) on this machine
         # Ask the OS where the cursor really is: injected moves are subject
         # to acceleration and clamping, so summing deltas would drift.
@@ -1027,7 +1140,14 @@ class App:
             crossing = self._edge_detector.observe(pos[0], pos[1], move.dx, move.dy)
         else:
             crossing = self._edge_detector.update(move.dx, move.dy)
-        if crossing is None or _peer_of(crossing.target_peer_id) != self._controller_id:
+        if crossing is None:
+            self._explain_no_jump()
+            return
+        if _peer_of(crossing.target_peer_id) != self._controller_id:
+            self._explain_no_jump(
+                f"this edge leads to {crossing.target_peer_id}, not the controller "
+                f"{self._controller_id}",
+            )
             return
 
         log.info(
@@ -1035,7 +1155,9 @@ class App:
             crossing.target_peer_id, crossing.entry_x, crossing.entry_y,
         )
         conn = self._controller_conn
+        session = self._incoming_session
         self._advance_capture_epoch()
+        self._incoming_session = 0
         self._state = AppState.ACTIVE_LOCAL
         self._controller_id = None
         self._controller_conn = None
@@ -1045,6 +1167,7 @@ class App:
         if self._loop is not None:
             self._loop.create_task(conn.send_switch_focus(
                 crossing.target_peer_id, crossing.entry_x, crossing.entry_y,
+                return_focus=True, session=session,
             ))
 
 
@@ -1079,9 +1202,9 @@ async def _wait_event(event: asyncio.Event, timeout: float) -> bool:
     return True
 
 
-async def _send_release(conn: ControlConnection, target: str) -> None:
+async def _send_release(conn: ControlConnection, target: str, session: int = 0) -> None:
     try:
-        await conn.send_switch_focus(target, 0, 0, release=True)
+        await conn.send_switch_focus(target, 0, 0, release=True, session=session)
     except (ConnectionError, OSError):
         log.debug("Could not send focus release; connection closed")
 
@@ -1119,3 +1242,11 @@ def _monitors_from_hello(conn: ControlConnection) -> list[MonitorInfo]:
 def _peer_of(screen_id: str) -> str:
     """Strip the ``:N`` monitor suffix from a layout key."""
     return screen_id.rsplit(":", 1)[0] if ":" in screen_id else screen_id
+
+
+def _session_of(payload: dict[str, Any]) -> int:
+    """Read a focus session, treating legacy/absent values as zero."""
+    try:
+        return max(0, int(payload.get("session", 0) or 0))
+    except (TypeError, ValueError):
+        return 0

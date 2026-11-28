@@ -33,6 +33,7 @@ class EdgeDetector:
         self._y = first.y + first.height // 2
         # Last dead edge logged, so pushing against it logs once, not per move
         self._logged_edge: tuple[str, Edge] | None = None
+        self._last_edge: tuple[str, Edge, int, int] | None = None
 
     @classmethod
     def from_layout(cls, layout: ScreenLayout, local_peer_id: str) -> EdgeDetector:
@@ -50,6 +51,11 @@ class EdgeDetector:
     @property
     def y(self) -> int:
         return self._y
+
+    @property
+    def last_edge(self) -> tuple[str, Edge, int, int] | None:
+        """The most recent outward push: screen, edge and cursor position."""
+        return self._last_edge
 
     def reset(self, x: int, y: int) -> None:
         """Set the absolute cursor position (e.g. synced from the OS)."""
@@ -99,8 +105,10 @@ class EdgeDetector:
             edge = Edge.TOP
         if edge is None:
             self._logged_edge = None
+            self._last_edge = None
             return None
 
+        self._last_edge = (s.peer_id, edge, self._x, self._y)
         along = self._y - s.y if edge in (Edge.LEFT, Edge.RIGHT) else self._x - s.x
         crossing = self._layout.map_edge_crossing(s.peer_id, edge, along)
         if crossing is None or crossing.target_peer_id in self._local_ids:
@@ -112,6 +120,7 @@ class EdgeDetector:
                 )
             return None
         self._logged_edge = None
+        self._last_edge = None
         return crossing
 
     def _screen_at(self, x: int, y: int) -> ScreenInfo | None:

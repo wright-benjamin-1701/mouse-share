@@ -1,7 +1,7 @@
 """Binary codec for UDP wire format using struct.Struct.
 
-Wire format per the spec:
-  Header (4 bytes): version:u8 | flags:u8 | count:u16 (LE)
+Wire format:
+  Header (8 bytes): version:u8 | flags:u8 | focus_session:u32 | count:u16 (LE)
   Per event:
     MouseMove:    0x01 | dx:i16 | dy:i16        (5 bytes)
     MouseButton:  0x03 | button:u8 | pressed:u8 (3 bytes)
@@ -29,11 +29,11 @@ from mouse_share.event.types import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 MAX_EVENTS_PER_BATCH = 64
 
 # Pre-compiled struct formats for zero per-call overhead
-_HEADER = struct.Struct("<BBH")  # version, flags, count
+_HEADER = struct.Struct("<BBHI")  # version, flags, focus session, count
 _MOUSE_MOVE = struct.Struct("<Bhh")  # type, dx, dy
 _MOUSE_BUTTON = struct.Struct("<BBB")  # type, button, pressed
 _MOUSE_SCROLL = struct.Struct("<Bhh")  # type, dx, dy
@@ -49,18 +49,21 @@ _DECODERS: dict[int, tuple[struct.Struct, int]] = {
 }
 
 
-def encode_batch(events: Sequence[InputEvent], flags: int = 0) -> bytes:
+def encode_batch(events: Sequence[InputEvent], flags: int = 0, session: int = 0) -> bytes:
     """Encode a batch of events into a single UDP datagram.
 
-    Raises ValueError if batch exceeds MAX_EVENTS_PER_BATCH.
+    The focus session lets a receiver discard input that was in flight when
+    focus moved elsewhere. Raises ValueError if the batch is too large.
     """
     count = len(events)
     if count > MAX_EVENTS_PER_BATCH:
         raise ValueError(f"Batch size {count} exceeds max {MAX_EVENTS_PER_BATCH}")
     if count == 0:
         raise ValueError("Cannot encode empty batch")
+    if not 0 <= session <= 0xFFFFFFFF:
+        raise ValueError("Focus session must fit in u32")
 
-    parts: list[bytes] = [_HEADER.pack(PROTOCOL_VERSION, flags, count)]
+    parts: list[bytes] = [_HEADER.pack(PROTOCOL_VERSION, flags, session, count)]
 
     for event in events:
         match event:
@@ -80,16 +83,14 @@ def encode_batch(events: Sequence[InputEvent], flags: int = 0) -> bytes:
     return b"".join(parts)
 
 
-def decode_batch(data: bytes) -> tuple[int, int, list[InputEvent]]:
-    """Decode a UDP datagram into a list of events.
-
-    Returns (version, flags, events).
-    Raises ValueError on malformed data.
-    """
+def decode_datagram(data: bytes) -> tuple[int, int, int, list[InputEvent]]:
+    """Decode a UDP datagram into (version, flags, focus session, events)."""
     if len(data) < _HEADER.size:
         raise ValueError(f"Datagram too short: {len(data)} bytes")
 
-    version, flags, count = _HEADER.unpack_from(data, 0)
+    version, flags, session, count = _HEADER.unpack_from(data, 0)
+    if version != PROTOCOL_VERSION:
+        raise ValueError(f"Unsupported protocol version: {version}")
     if count == 0 or count > MAX_EVENTS_PER_BATCH:
         raise ValueError(f"Invalid event count: {count}")
 
@@ -124,4 +125,10 @@ def decode_batch(data: bytes) -> tuple[int, int, list[InputEvent]]:
             case EventType.KEY_RELEASE:
                 events.append(KeyRelease(scancode=fields[1]))
 
+    return version, flags, session, events
+
+
+def decode_batch(data: bytes) -> tuple[int, int, list[InputEvent]]:
+    """Compatibility wrapper returning (version, flags, events)."""
+    version, flags, _session, events = decode_datagram(data)
     return version, flags, events

@@ -49,8 +49,9 @@ class TestTour:
         assert not capture.suppressing
         calls = conn.send_switch_focus.await_args_list
         assert calls[0].args == ("remote:1", 1280, 720)
-        assert calls[0].kwargs == {"tour": True}
-        assert calls[-1].kwargs == {"release": True}
+        assert calls[0].kwargs["tour"] is True
+        assert calls[0].kwargs["session"] is not None
+        assert calls[-1].kwargs["release"] is True
         assert _udp_moves(app._udp_transport) == [MouseMove(3, 0), MouseMove(-3, 0)]
         assert app.status()["touring"] is False
 
@@ -97,7 +98,7 @@ class TestTour:
         assert result["skipped_reason"] == "user input"
         assert app.state == AppState.ACTIVE_LOCAL
         assert MouseMove(5, 0) not in _udp_moves(app._udp_transport)
-        assert conn.send_switch_focus.await_args_list[-1].kwargs == {"release": True}
+        assert conn.send_switch_focus.await_args_list[-1].kwargs["release"] is True
 
     async def test_concurrent_tour_refused(self) -> None:
         app, capture, emulate, conn = _controller()
@@ -157,12 +158,13 @@ class TestControlledRelease:
         assert app.state == AppState.ACTIVE_LOCAL
         assert emulate.warped == (0, 10)
 
-    def test_release_from_other_connection_ignored(self) -> None:
+    def test_release_from_other_connection_still_clears_controller(self) -> None:
         app, capture, emulate = self._peer()
         conn = MagicMock()
         app._on_focus_from_controller(conn, "pc", {"target": "remote:0"})
         app._on_release_from_controller(MagicMock())
-        assert app.state == AppState.CONTROLLED
+        assert app.state == AppState.ACTIVE_LOCAL
+        assert app._controller_conn is None
 
 
 class TestCirclePattern:

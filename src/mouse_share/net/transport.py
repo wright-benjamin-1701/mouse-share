@@ -10,7 +10,7 @@ import asyncio
 import contextlib
 from typing import TYPE_CHECKING
 
-from mouse_share.event.codec import MAX_EVENTS_PER_BATCH, decode_batch, encode_batch
+from mouse_share.event.codec import MAX_EVENTS_PER_BATCH, decode_datagram, encode_batch
 from mouse_share.event.types import InputEvent, MouseMove
 from mouse_share.net.protocol import DEFAULT_UDP_PORT
 from mouse_share.net.sockopt import SocketOptions, apply_udp_opts
@@ -45,13 +45,16 @@ class UDPTransport(asyncio.DatagramProtocol):
         self._coalesce_dx: int = 0
         self._coalesce_dy: int = 0
         self._has_coalesced_move: bool = False
+        self._focus_session: int = 0
+        self.received_session: int = 0
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = transport  # type: ignore[assignment]
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         try:
-            _version, _flags, events = decode_batch(data)
+            _version, _flags, session, events = decode_datagram(data)
+            self.received_session = session
             self._on_events(events)
         except ValueError as e:
             if self._on_error:
@@ -68,6 +71,10 @@ class UDPTransport(asyncio.DatagramProtocol):
     def set_target(self, host: str, port: int = DEFAULT_UDP_PORT) -> None:
         """Set the target peer address for sending events."""
         self._target = (host, port)
+
+    def set_focus_session(self, session: int) -> None:
+        """Tag outgoing events with the current focus session."""
+        self._focus_session = session
 
     def queue_event(self, event: InputEvent) -> None:
         """Queue an event for batched sending.
@@ -124,7 +131,7 @@ class UDPTransport(asyncio.DatagramProtocol):
             batch = self._send_queue[:MAX_EVENTS_PER_BATCH]
             self._send_queue = self._send_queue[MAX_EVENTS_PER_BATCH:]
             try:
-                data = encode_batch(batch)
+                data = encode_batch(batch, session=self._focus_session)
                 self._transport.sendto(data, self._target)
             except (ValueError, OSError):
                 pass  # Drop on encode/send failure; fire-and-forget
@@ -161,4 +168,4 @@ async def create_udp_transport(
     if sock is not None:
         apply_udp_opts(sock, sock_opts)
     protocol.start_flush_loop(loop)
-    return transport, protocol  # type: ignore[return-value]
+    return transport, protocol

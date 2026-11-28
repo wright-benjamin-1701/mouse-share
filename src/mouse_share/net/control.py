@@ -41,6 +41,8 @@ class ControlConnection:
         self._ping_sent_at: float | None = None
         self._handlers: dict[ControlMessageType, list[Any]] = {}
         self._closed = False
+        self._focus_seq = 0
+        self._pending_focus_session = 0
 
     @property
     def peer_info(self) -> dict[str, Any]:
@@ -134,6 +136,12 @@ class ControlConnection:
         self._ping_sent_at = time.monotonic()
         await self.send(ControlMessageType.PING, {"timestamp": self._ping_sent_at})
 
+    def begin_focus(self) -> int:
+        """Allocate a session id for the focus switch/about to be sent."""
+        self._focus_seq += 1
+        self._pending_focus_session = self._focus_seq
+        return self._focus_seq
+
     async def send_switch_focus(
         self,
         target_peer: str,
@@ -142,22 +150,30 @@ class ControlConnection:
         *,
         tour: bool = False,
         release: bool = False,
+        return_focus: bool = False,
+        session: int | None = None,
     ) -> None:
-        """Notify peer of an edge-crossing focus switch.
+        """Notify peer of a focus change.
 
-        *tour* marks a brief keep-awake visit (the peer restores its cursor
-        afterwards); *release* tells a peer we were driving that the
-        controller has taken focus back without an edge crossing.
+        ``return_focus`` distinguishes a handback from a takeover, so both
+        ends interpret the message the same way regardless of which TCP
+        connection carried it. ``session`` lets stale messages be ignored.
         """
+        if session is None:
+            session = self._pending_focus_session or self.begin_focus()
+        self._pending_focus_session = 0
         payload: dict[str, Any] = {
             "target": target_peer,
             "entry_x": entry_x,
             "entry_y": entry_y,
+            "session": session,
         }
         if tour:
             payload["tour"] = True
         if release:
             payload["release"] = True
+        if return_focus:
+            payload["return_focus"] = True
         await self.send(ControlMessageType.SWITCH_FOCUS, payload)
 
     async def send_screen_config(self, offset_x: int, offset_y: int) -> None:
