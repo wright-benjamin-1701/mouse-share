@@ -308,4 +308,4 @@ results:
 | High latency | Check that traffic is on ethernet, not Wi-Fi (`ip route get <peer_ip>`) |
 | Firewall blocking | Open ports 24800-24802 TCP+UDP (see above) |
 | Service won't start | Check logs: `journalctl --user -u mouse-share` (Linux) or `/tmp/mouse-share.log` (macOS) |
-| Focus won't switch to a peer a second time | Update and restart mouse-share on both machines — stale input from a hand-back is now discarded |
+| Focus won't switch to a peer a second time | Update and restart mouse-share on both machines — stale input is discarded and the edge detector resyncs from the real cursor |

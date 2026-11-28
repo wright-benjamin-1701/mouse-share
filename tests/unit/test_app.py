@@ -255,6 +255,29 @@ class TestFocusSwitch:
         conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
 
     @pytest.mark.asyncio
+    async def test_local_edge_detection_resyncs_from_os_cursor(self) -> None:
+        """A drifted edge detector is corrected from the real cursor position."""
+        app, capture, emulate = _make_app()
+        app._loop = asyncio.get_running_loop()
+        app._state = AppState.ACTIVE_LOCAL
+        app._local_monitors = app._detect_local_monitors()
+        app._setup_layout()
+        app._rebuild_edge_detector()
+        app._place_peer("remote", PEER_MONITORS, Edge.RIGHT)
+        app._edge_detector.reset(100, 100)  # simulator for a stale accumulated position
+        capture.position = (1919, 540)
+
+        conn = MagicMock()
+        conn.send_switch_focus = AsyncMock()
+        app._peer_connections["remote"] = conn
+
+        app._handle_captured_event(MouseMove(dx=1, dy=0))
+        await asyncio.sleep(0)
+
+        assert app.state == AppState.ACTIVE_REMOTE
+        conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
+
+    @pytest.mark.asyncio
     async def test_crossing_switches_to_connected_peer(self) -> None:
         """A crossing onto ``peer:N`` uses the connection keyed by ``peer``."""
         app, capture, emulate = _make_app()

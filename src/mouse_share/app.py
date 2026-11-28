@@ -735,7 +735,13 @@ class App:
             self._local_held.update(event)
             # Edge detection: only mouse moves can trigger crossings
             if isinstance(event, MouseMove) and self._edge_detector is not None:
-                crossing = self._edge_detector.update(event.dx, event.dy)
+                pos = self._capture.cursor_position()
+                if pos is not None:
+                    # Injected warps, OS clamping and DPI scaling can all leave
+                    # accumulated deltas out of step with the real cursor.
+                    crossing = self._edge_detector.observe(pos[0], pos[1], event.dx, event.dy)
+                else:
+                    crossing = self._edge_detector.update(event.dx, event.dy)
                 if crossing is not None and self._local_held.buttons:
                     # Mid-drag: the drag can't follow to another machine, and
                     # its release would land there, leaving ours held down.

@@ -19,4 +19,7 @@ the next edge push is no longer at the peer's boundary.
 - Advance the epoch on every focus/suppression transition and drop stale events.
 - Add a regression test that queues a pre-hand-back event, returns focus, and
   verifies the next crossing works.
+- Also resync the controller's edge detector from the real OS cursor on every
+  local move, so any remaining drift (warps, clamping, DPI, queued events)
+  cannot leave the detector away from the actual edge.
 - Run unit tests, lint, and type checking.
