@@ -138,6 +138,9 @@ class App:
         # Track which peer currently has focus
         self._remote_peer_id: str | None = None
         self._seen_mouse_move = False
+        # Events captured before a focus transition are stale once the cursor
+        # has been warped; dropping them keeps the edge detector in sync.
+        self._capture_epoch = 0
 
         # The peer currently driving us (CONTROLLED state), if any
         self._controller_id: str | None = None
@@ -460,6 +463,7 @@ class App:
         log.info("Connection to %s closed", peer_id)
         del self._peer_connections[peer_id]
         if self._remote_peer_id == peer_id:
+            self._advance_capture_epoch()
             self._state = AppState.ACTIVE_LOCAL
             self._remote_peer_id = None
             self._capture.set_suppressing(False)
@@ -665,10 +669,15 @@ class App:
                     del self._inbound_connections[peer_id]
                 self._unplace_peer(peer_id)
             if self._controller_conn is conn:
+                self._advance_capture_epoch()
                 self._release_injected()  # its releases will never arrive now
                 self._state = AppState.ACTIVE_LOCAL
                 self._controller_id = None
                 self._controller_conn = None
+
+    def _advance_capture_epoch(self) -> None:
+        """Invalidate captured events queued before a focus/suppression change."""
+        self._capture_epoch += 1
 
     def _on_escape_hotkey(self) -> None:
         """Called from capture thread when Ctrl+Alt+Escape is detected."""
@@ -680,6 +689,7 @@ class App:
         if self._state != AppState.ACTIVE_REMOTE:
             return
         log.warning("Escape hotkey pressed — forcing local focus")
+        self._advance_capture_epoch()
         # The hotkey's own Ctrl+Alt already went to the peer; release them
         # (and anything else held) there before we stop sending.
         releases = self._sent_held.release_events()
@@ -696,10 +706,14 @@ class App:
         """Callback from the capture thread — marshals to the event loop."""
         if self._loop is None:
             return
-        self._loop.call_soon_threadsafe(self._handle_captured_event, event)
+        epoch = self._capture_epoch
+        self._loop.call_soon_threadsafe(self._handle_captured_event, event, epoch)
 
-    def _handle_captured_event(self, event: InputEvent) -> None:
+    def _handle_captured_event(self, event: InputEvent, epoch: int | None = None) -> None:
         """Process a captured event on the event loop."""
+        if epoch is not None and epoch != self._capture_epoch:
+            log.debug("Dropping stale captured event from epoch %d", epoch)
+            return
         # Capture only reports physical input (injected events are skipped)
         self._last_real_input = time.monotonic()
         if isinstance(event, MouseMove) and not self._seen_mouse_move:
@@ -748,6 +762,7 @@ class App:
             log.debug("No outbound connection to %s for focus switch", peer_id)
             return
 
+        self._advance_capture_epoch()
         self._state = AppState.ACTIVE_REMOTE
         self._remote_peer_id = peer_id
         self._capture.set_suppressing(True)
@@ -765,6 +780,7 @@ class App:
 
     def _return_focus_local(self, *, notify_peer: bool) -> None:
         """Take focus back from the peer we're driving, without an edge crossing."""
+        self._advance_capture_epoch()
         peer_id = self._remote_peer_id
         releases = self._sent_held.release_events()
         if self._udp_transport is not None:
@@ -919,6 +935,7 @@ class App:
         self._capture.set_suppressing(False)
         self._sent_held.clear()  # the peer released them when handing back
         self._enter_at(payload)
+        self._advance_capture_epoch()
 
     def _on_focus_from_controller(
         self, conn: ControlConnection, peer_id: str, payload: dict[str, Any],
@@ -932,6 +949,7 @@ class App:
         self._controller_id = peer_id
         self._controller_conn = conn
         self._enter_at(payload)
+        self._advance_capture_epoch()
 
     def _on_release_from_controller(self, conn: ControlConnection) -> None:
         """The controller took focus back without crossing our edge (e.g. a tour ended)."""
@@ -946,6 +964,7 @@ class App:
         if pos is not None:
             self._emulate.warp(*pos)
         self._sync_cursor()
+        self._advance_capture_epoch()
 
     def _enter_at(self, payload: dict[str, Any]) -> None:
         """Warp the cursor to a SWITCH_FOCUS entry point."""
@@ -1005,6 +1024,7 @@ class App:
             crossing.target_peer_id, crossing.entry_x, crossing.entry_y,
         )
         conn = self._controller_conn
+        self._advance_capture_epoch()
         self._state = AppState.ACTIVE_LOCAL
         self._controller_id = None
         self._controller_conn = None

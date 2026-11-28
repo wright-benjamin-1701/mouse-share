@@ -224,6 +224,37 @@ class TestFocusSwitch:
         assert app._edge_detector.y == 300
 
     @pytest.mark.asyncio
+    async def test_stale_capture_events_dropped_after_focus_return(self) -> None:
+        """Events queued before the hand-back warp must not move the detector."""
+        app, capture, emulate = _make_app()
+        app._loop = asyncio.get_running_loop()
+        app._state = AppState.ACTIVE_REMOTE
+        capture.suppressing = True
+        app._local_monitors = [
+            MonitorInfo("M0", 0, 0, 1920, 1080, True),
+            MonitorInfo("M1", 1920, 0, 2560, 1440, False),
+        ]
+        app._setup_layout()
+        app._rebuild_edge_detector()
+        app._place_peer("remote", PEER_MONITORS, Edge.RIGHT)
+
+        # Captured while the peer still had focus, before the cursor warp.
+        app._on_capture_event(MouseMove(dx=-500, dy=0))
+        await app._on_switch_focus({"target": "test-local:1", "entry_x": 2559, "entry_y": 720})
+        await asyncio.sleep(0)
+
+        assert app.state == AppState.ACTIVE_LOCAL
+        assert (app._edge_detector.x, app._edge_detector.y) == (4479, 720)
+
+        conn = MagicMock()
+        conn.send_switch_focus = AsyncMock()
+        app._peer_connections["remote"] = conn
+        app._on_capture_event(MouseMove(dx=10, dy=0))
+        await asyncio.sleep(0.01)
+
+        conn.send_switch_focus.assert_awaited_once_with("remote:0", 0, 540)
+
+    @pytest.mark.asyncio
     async def test_crossing_switches_to_connected_peer(self) -> None:
         """A crossing onto ``peer:N`` uses the connection keyed by ``peer``."""
         app, capture, emulate = _make_app()
