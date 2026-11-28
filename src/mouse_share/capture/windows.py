@@ -131,6 +131,7 @@ class WindowsCapture:
     def __init__(self) -> None:
         self._on_event: Callable[[InputEvent], None] | None = None
         self._suppressing = False
+        self._ignoring = False
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
         self._mouse_hook: ctypes.wintypes.HHOOK | None = None
@@ -163,6 +164,12 @@ class WindowsCapture:
             # measure the next move from wherever it was parked.
             self._last_x = self._last_y = None
         self._suppressing = suppressing
+
+    def set_ignoring(self, ignoring: bool) -> None:
+        """Drop captured input while this machine is being driven remotely."""
+        self._ignoring = ignoring
+        if ignoring:
+            self._last_x = self._last_y = None
 
     @staticmethod
     def _screen_center() -> tuple[int, int]:
@@ -221,7 +228,7 @@ class WindowsCapture:
             if info.flags & LLMHF_INJECTED:
                 return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
-            event = self._parse_mouse_event(w_param, info)
+            event = None if self._ignoring else self._parse_mouse_event(w_param, info)
             if event is not None:
                 self._on_event(event)
 
@@ -308,10 +315,11 @@ class WindowsCapture:
                     self._escape_cb()
                     return user32.CallNextHookEx(None, n_code, w_param, l_param)
 
-                if pressed:
-                    self._on_event(KeyPress(scancode=hid))
-                elif w_param in (WM_KEYUP, WM_SYSKEYUP):
-                    self._on_event(KeyRelease(scancode=hid))
+                if not self._ignoring:
+                    if pressed:
+                        self._on_event(KeyPress(scancode=hid))
+                    elif w_param in (WM_KEYUP, WM_SYSKEYUP):
+                        self._on_event(KeyRelease(scancode=hid))
 
             if self._suppressing:
                 return 1

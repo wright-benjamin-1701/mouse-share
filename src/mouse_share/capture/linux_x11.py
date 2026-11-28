@@ -63,6 +63,7 @@ class X11Capture:
     def __init__(self) -> None:
         self._on_event: Callable[[InputEvent], None] | None = None
         self._suppressing = False
+        self._ignoring = False
         self._thread: threading.Thread | None = None
         self._record_display: display.Display | None = None
         self._control_display: display.Display | None = None
@@ -154,6 +155,13 @@ class X11Capture:
                 self._last_x = self._last_y = None
             self._control_display.flush()
 
+    def set_ignoring(self, ignoring: bool) -> None:
+        """Drop captured input while this machine is being driven remotely."""
+        with self._lock:
+            self._ignoring = ignoring
+            if ignoring:
+                self._last_x = self._last_y = None
+
     def set_escape_callback(self, callback: Callable[[], None]) -> None:
         self._escape_cb = callback
 
@@ -211,6 +219,8 @@ class X11Capture:
             root_y = int.from_bytes(data[22:24], "little", signed=True)
             move: MouseMove | None = None
             with self._lock:
+                if self._ignoring:
+                    return
                 if self._last_x is not None and self._last_y is not None:
                     dx = root_x - self._last_x
                     dy = root_y - self._last_y
@@ -229,6 +239,9 @@ class X11Capture:
                 self._on_event(move)
 
         elif event_type in (X.ButtonPress, X.ButtonRelease):
+            with self._lock:
+                if self._ignoring:
+                    return
             button = data[1]
             pressed = event_type == X.ButtonPress
 
@@ -261,6 +274,9 @@ class X11Capture:
                 if self._hotkey.key_event(hid, pressed) and self._escape_cb is not None:
                     self._escape_cb()
                     return
+                with self._lock:
+                    if self._ignoring:
+                        return
 
                 if pressed:
                     self._on_event(KeyPress(scancode=hid))

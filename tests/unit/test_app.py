@@ -33,6 +33,7 @@ class MockCapture:
         self.started = False
         self.stopped = False
         self.suppressing = False
+        self.ignoring = False
 
     def start(self, on_event):
         self.on_event = on_event
@@ -43,6 +44,9 @@ class MockCapture:
 
     def set_suppressing(self, suppressing):
         self.suppressing = suppressing
+
+    def set_ignoring(self, ignoring):
+        self.ignoring = ignoring
 
     def set_escape_callback(self, callback):
         self.escape_callback = callback
@@ -206,6 +210,42 @@ class TestRemoteEvents:
 
         app._on_remote_events([MouseMove(dx=5, dy=0)], session=7)
         assert emulate.events == [MouseMove(dx=5, dy=0)]
+
+
+class TestCaptureIgnoring:
+    @pytest.mark.asyncio
+    async def test_ignored_while_controlled_then_released(self) -> None:
+        app, capture, emulate = _make_app()
+        app._loop = asyncio.get_running_loop()
+        app._capture_grace = 0.01
+        conn = MagicMock()
+
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "test-local:0", "entry_x": 0, "entry_y": 0},
+        )
+        assert capture.ignoring
+
+        app._on_release_from_controller(conn)
+        await asyncio.sleep(0.03)
+        assert not capture.ignoring
+
+    @pytest.mark.asyncio
+    async def test_rapid_reentry_keeps_capture_ignored(self) -> None:
+        app, capture, emulate = _make_app()
+        app._loop = asyncio.get_running_loop()
+        app._capture_grace = 0.01
+        conn = MagicMock()
+
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "test-local:0", "entry_x": 0, "entry_y": 0},
+        )
+        app._on_release_from_controller(conn)
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "test-local:0", "entry_x": 0, "entry_y": 0},
+        )
+        await asyncio.sleep(0.03)
+
+        assert capture.ignoring
 
 
 class TestEdgeDiagnostics:

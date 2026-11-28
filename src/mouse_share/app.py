@@ -146,6 +146,11 @@ class App:
         self._outgoing_session = 0
         self._incoming_session = 0
         self._last_edge_reason: tuple[str, str, str] | None = None
+        # While driven by a peer, injected events are re-captured as local
+        # input on X11. Ignore them until shortly after focus leaves again.
+        self._capture_ignore_gen = 0
+        self._capture_ignore_timer: asyncio.Handle | None = None
+        self._capture_grace = 0.15
 
         # The peer currently driving us (CONTROLLED state), if any
         self._controller_id: str | None = None
@@ -673,6 +678,7 @@ class App:
                 self._unplace_peer(peer_id)
             if self._controller_conn is conn:
                 self._advance_capture_epoch()
+                self._release_capture_ignore()
                 self._incoming_session = 0
                 self._release_injected()  # its releases will never arrive now
                 self._state = AppState.ACTIVE_LOCAL
@@ -682,6 +688,35 @@ class App:
     def _advance_capture_epoch(self) -> None:
         """Invalidate captured events queued before a focus/suppression change."""
         self._capture_epoch += 1
+
+    def _ignore_capture(self) -> None:
+        """Stop treating local input as ours while a peer drives this machine."""
+        self._capture_ignore_gen += 1
+        self._cancel_capture_ignore_timer()
+        self._capture.set_ignoring(True)
+
+    def _release_capture_ignore(self, grace: float | None = None) -> None:
+        """Resume local capture, after a grace period for injected events."""
+        self._capture_ignore_gen += 1
+        gen = self._capture_ignore_gen
+        self._cancel_capture_ignore_timer()
+        delay = self._capture_grace if grace is None else grace
+        if self._loop is None or delay <= 0:
+            self._finish_capture_ignore(gen)
+            return
+        self._capture_ignore_timer = self._loop.call_later(
+            delay, lambda: self._finish_capture_ignore(gen),
+        )
+
+    def _cancel_capture_ignore_timer(self) -> None:
+        if self._capture_ignore_timer is not None:
+            self._capture_ignore_timer.cancel()
+            self._capture_ignore_timer = None
+
+    def _finish_capture_ignore(self, gen: int) -> None:
+        self._capture_ignore_timer = None
+        if gen == self._capture_ignore_gen:
+            self._capture.set_ignoring(False)
 
     def _on_escape_hotkey(self) -> None:
         """Called from capture thread when Ctrl+Alt+Escape is detected."""
@@ -694,6 +729,7 @@ class App:
             return
         log.warning("Escape hotkey pressed — forcing local focus")
         self._advance_capture_epoch()
+        self._release_capture_ignore(grace=0)
         session = self._outgoing_session
         # The hotkey's own Ctrl+Alt already went to the peer; release them
         # (and anything else held) there before we stop sending.
@@ -826,6 +862,7 @@ class App:
         self._outgoing_session = session
         if self._udp_transport is not None:
             self._udp_transport.set_focus_session(session)
+        self._release_capture_ignore(grace=0)
         self._advance_capture_epoch()
         self._state = AppState.ACTIVE_REMOTE
         self._remote_peer_id = peer_id
@@ -1024,6 +1061,7 @@ class App:
             )
             return
         log.info("Focus returned on %s", payload.get("target"))
+        self._release_capture_ignore(grace=0)
         self._outgoing_session = 0
         if self._udp_transport is not None:
             self._udp_transport.set_focus_session(0)
@@ -1043,6 +1081,7 @@ class App:
             peer_id, payload.get("target"), payload.get("session", 0),
         )
         self._incoming_session = _session_of(payload)
+        self._ignore_capture()
         if self._udp_transport is not None:
             self._udp_transport.set_focus_session(0)
         self._release_injected()  # anything left from a previous visit
@@ -1062,6 +1101,7 @@ class App:
                 self._controller_id,
             )
         log.info("Focus released by %s", self._controller_id)
+        self._release_capture_ignore()
         self._incoming_session = 0
         self._release_injected()
         self._state = AppState.ACTIVE_LOCAL
@@ -1165,6 +1205,7 @@ class App:
         conn = self._controller_conn
         session = self._incoming_session
         self._advance_capture_epoch()
+        self._release_capture_ignore()
         self._incoming_session = 0
         self._state = AppState.ACTIVE_LOCAL
         self._controller_id = None

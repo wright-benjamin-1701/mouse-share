@@ -35,6 +35,10 @@ class CaptureBackend(Protocol):
         """Toggle whether captured events are suppressed from the local OS."""
         ...
 
+    def set_ignoring(self, ignoring: bool) -> None:
+        """Stop delivering captured events to the app (hotkeys still fire)."""
+        ...
+
     def set_escape_callback(self, callback: Callable[[], None]) -> None:
         """Register a callback fired when the escape hotkey (Ctrl+Alt+Esc) is detected."""
         ...
