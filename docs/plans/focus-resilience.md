@@ -24,6 +24,9 @@ whether the arrangement, a missing connection, or held input was responsible.
 
 - Add a focus session id to the UDP header and to SWITCH_FOCUS. Drop stale UDP
   batches by session rather than dropping all input while not `CONTROLLED`.
+- Stop processing a UDP batch as soon as an event in it hands focus back. The
+  remaining injected events were being re-captured as fresh local input and
+  immediately re-crossing the edge.
 - Add explicit `return_focus` and `release` intents to SWITCH_FOCUS and dispatch
   on the payload on both inbound and outbound connections.
 - Send a focus release to the peer from `_force_local_focus()`.

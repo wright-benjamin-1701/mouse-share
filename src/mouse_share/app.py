@@ -1112,7 +1112,15 @@ class App:
                 len(events), session, self._incoming_session,
             )
             return
-        for event in events:
+        for index, event in enumerate(events):
+            if self._state != AppState.CONTROLLED or (
+                self._incoming_session and session != self._incoming_session
+            ):
+                log.debug(
+                    "Dropping %d remaining event(s) from focus batch",
+                    len(events) - index,
+                )
+                break
             self._emulate.inject(event)
             self._injected_held.update(event)
             if isinstance(event, MouseMove):

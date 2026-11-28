@@ -79,6 +79,15 @@ class MockEmulate:
     position: tuple[int, int] | None = None
 
 
+class MovingEmulate(MockEmulate):
+    """Emulate mock whose cursor actually advances on injected moves."""
+
+    def inject(self, event):
+        super().inject(event)
+        if isinstance(event, MouseMove) and self.position is not None:
+            self.position = (self.position[0] + event.dx, self.position[1] + event.dy)
+
+
 def _make_app(
     peer_id: str = "test-local",
     width: int = 1920,
@@ -435,6 +444,31 @@ class TestControlledReturn:
 
         assert emulate.events == []
         assert app.state == AppState.ACTIVE_LOCAL
+        conn.send_switch_focus.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_batch_stops_after_handback(self) -> None:
+        """Later events in a batch must not be injected once focus has left."""
+        app, capture, _ = self._controlled_app()
+        emulate = MovingEmulate()
+        app._emulate = emulate
+        app._loop = asyncio.get_running_loop()
+        conn = MagicMock()
+        conn.send_switch_focus = AsyncMock()
+
+        app._on_focus_from_controller(
+            conn, "pc", {"target": "linux:0", "entry_x": 0, "entry_y": 700},
+        )
+        emulate.position = (0, 700)
+        app._on_remote_events([
+            MouseMove(dx=-60, dy=20),  # crosses back to the controller
+            MouseMove(dx=-60, dy=0),   # would bounce focus straight back again
+            MouseMove(dx=-60, dy=0),
+        ])
+        await asyncio.sleep(0)
+
+        assert app.state == AppState.ACTIVE_LOCAL
+        assert emulate.events == [MouseMove(dx=-60, dy=20)]
         conn.send_switch_focus.assert_awaited_once()
 
     def test_no_return_explains_edge_without_controller(
