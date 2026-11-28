@@ -944,7 +944,7 @@ class App:
                     continue
                 visited.append(peer_id)
                 await self._tour_moves(abort, moves, dwell)
-                if self._state == AppState.ACTIVE_REMOTE and self._remote_peer_id == peer_id:
+                if cast("AppState", self._state) == AppState.ACTIVE_REMOTE and self._remote_peer_id == peer_id:
                     self._return_focus_local(notify_peer=True)
         finally:
             if self._state == AppState.ACTIVE_REMOTE:
