@@ -940,7 +940,7 @@ class App:
                 if target is None:
                     continue
                 self._initiate_focus_switch(*target, tour=True)
-                if cast(AppState, self._state) != AppState.ACTIVE_REMOTE:
+                if cast("AppState", self._state) != AppState.ACTIVE_REMOTE:
                     continue
                 visited.append(peer_id)
                 await self._tour_moves(abort, moves, dwell)
