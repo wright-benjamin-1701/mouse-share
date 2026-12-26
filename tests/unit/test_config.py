@@ -1,12 +1,16 @@
 """Tests for config.py — round-trip save/load, defaults, missing file."""
 
+import sys
 from pathlib import Path
+
+import pytest
 
 from mouse_share.config import (
     AppConfig,
     PeerConfig,
     PlacementConfig,
     ScreenConfig,
+    ensure_pairing_key,
     load_config,
     save_config,
 )
@@ -85,3 +89,24 @@ class TestRoundTrip:
         path = tmp_path / "config.json"
         path.write_text('{"local_peer_id": "test"}')
         assert load_config(path).placements == []
+
+
+class TestPairingKey:
+    def test_created_once_and_keeps_other_settings(self, tmp_path: Path) -> None:
+        path = tmp_path / "config.json"
+        save_config(AppConfig(local_peer_id="me"), path)
+        key, created = ensure_pairing_key(path)
+        assert created
+        assert ensure_pairing_key(path) == (key, False)
+        assert load_config(path).local_peer_id == "me"
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    def test_config_file_is_private(self, tmp_path: Path) -> None:
+        path = tmp_path / "config.json"
+        path.write_text("{}")
+        path.chmod(0o644)
+        ensure_pairing_key(path)
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    def test_key_is_not_in_repr(self) -> None:
+        assert "sekrit" not in repr(AppConfig(pairing_key="sekrit"))

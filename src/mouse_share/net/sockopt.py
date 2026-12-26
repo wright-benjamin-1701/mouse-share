@@ -30,6 +30,7 @@ DSCP_EF: int = 0xB8
 # Linux-only socket option constants (not in the socket module on all platforms)
 _SO_BUSY_POLL = 46  # linux/socket.h
 _SO_PRIORITY = 12  # linux/socket.h SO_PRIORITY
+_SO_BINDTODEVICE = 25  # linux/socket.h; the socket module only has it on Linux
 
 _IS_LINUX = sys.platform == "linux"
 
@@ -103,7 +104,7 @@ def _apply_linux_opts(sock: socket.socket, opts: SocketOptions) -> None:
         with contextlib.suppress(OSError):
             sock.setsockopt(
                 socket.SOL_SOCKET,
-                socket.SO_BINDTODEVICE,
+                _SO_BINDTODEVICE,
                 opts.bind_device.encode("utf-8"),
             )
 
@@ -250,7 +251,7 @@ def _enumerate_interfaces_fallback() -> dict[str, list[_IfAddr]]:
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
+            ip = str(info[4][0])
             if not _is_loopback(ip):
                 # We don't know the interface name in this fallback
                 result.setdefault("unknown", []).append(_IfAddr(socket.AF_INET, ip))

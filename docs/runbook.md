@@ -32,16 +32,27 @@ uv sync --extra linux --extra dev
 uv run mouse-share
 ```
 
-**Permissions for input capture** (needed for evdev/uinput backends):
+**Permissions** (Wayland sessions only; X11 needs none). Wayland doesn't let apps
+capture or inject input, so mouse-share uses the kernel's input devices directly:
 
 ```bash
-# Add yourself to the input group (log out and back in after)
+# Read keyboards and mice in /dev/input (log out and back in after)
 sudo usermod -aG input $USER
 
-# Or use udev rules for uinput access
+# Create virtual devices through /dev/uinput
+echo uinput | sudo tee /etc/modules-load.d/uinput.conf
+sudo modprobe uinput
 echo 'KERNEL=="uinput", MODE="0660", GROUP="input"' | sudo tee /etc/udev/rules.d/99-uinput.rules
 sudo udevadm control --reload-rules
+sudo udevadm trigger /dev/uinput
 ```
+
+> **Note**: Membership of the `input` group lets every program you run read all
+> keyboard input. Skip this on machines where that isn't acceptable.
+
+On Wayland, the real cursor position can't be read. If the crossing point drifts when
+this machine is the one in control, choose a flat mouse acceleration profile in your
+desktop's settings. Touchpads can't be used to control other machines yet.
 
 ### macOS
 
@@ -57,7 +68,8 @@ uv run mouse-share
 ```
 
 **Permissions**: macOS will prompt for Accessibility access on first run.
-Go to **System Settings > Privacy & Security > Accessibility** and enable mouse-share.
+Go to **System Settings > Privacy & Security > Accessibility**, enable mouse-share (or
+the terminal you start it from), then start mouse-share again.
 
 ### Windows
 
@@ -74,7 +86,33 @@ uv run mouse-share
 
 ---
 
-## 2. Running
+## 2. Pair your machines
+
+Machines only accept each other if they hold the same pairing key. The first start
+creates one. Show it on one machine:
+
+```bash
+uv run mouse-share --show-pairing-key
+```
+
+Then enter it on every other machine, and restart mouse-share there:
+
+```bash
+uv run mouse-share --set-pairing-key
+```
+
+- The key is stored as `pairing_key` in the config file (`~/.config/mouse-share/config.json`,
+  or `%APPDATA%\mouse-share\config.json` on Windows). Treat it like a password: anyone
+  who has it and can reach your network can type on your machines.
+- To revoke a machine, delete `pairing_key` on one machine, start it to create a new key,
+  and enter that key on the machines you want to keep.
+- All machines must run a version with pairing; older ones are rejected.
+- Pairing proves who is sending input. It does not encrypt it, so don't use mouse-share
+  on a network where others can capture your traffic.
+
+---
+
+## 3. Running
 
 ### Manual start
 
@@ -97,7 +135,7 @@ uv run mypy src/
 
 ---
 
-## 3. Auto-Start on Boot
+## 4. Auto-Start on Boot
 
 ### Linux (systemd user service)
 
@@ -249,7 +287,7 @@ Unregister-ScheduledTask -TaskName "mouse-share" -Confirm:$false
 
 ---
 
-## 4. Network Setup
+## 5. Network Setup
 
 mouse-share communicates over your LAN. Both machines need:
 
@@ -298,12 +336,13 @@ results:
 
 ---
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
 | `ModuleNotFoundError: mouse_share` | Run from the project dir with `uv run`, or `uv sync` first |
-| `Permission denied` on Linux evdev | Add yourself to the `input` group (see above) |
+| `Rejected unauthenticated peer` / `Pairing with … failed` | The pairing keys differ, or one machine runs an older version: see [Pair your machines](#2-pair-your-machines) |
+| `No readable keyboard or mouse` or `Can't write to /dev/uinput` (Wayland) | Set up the Linux permissions (see above) |
 | macOS blocks input capture | Enable Accessibility in System Settings |
 | High latency | Check that traffic is on ethernet, not Wi-Fi (`ip route get <peer_ip>`) |
 | Firewall blocking | Open ports 24800-24802 TCP+UDP (see above) |

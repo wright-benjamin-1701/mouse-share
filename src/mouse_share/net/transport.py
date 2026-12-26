@@ -8,18 +8,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
+import time
 from typing import TYPE_CHECKING
 
 from mouse_share.event.codec import MAX_EVENTS_PER_BATCH, decode_datagram, encode_batch
 from mouse_share.event.types import InputEvent, MouseMove
+from mouse_share.net.auth import DatagramSigner, DatagramVerifier, PairingError
 from mouse_share.net.protocol import DEFAULT_UDP_PORT
 from mouse_share.net.sockopt import SocketOptions, apply_udp_opts
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+log = logging.getLogger(__name__)
+
 # Flush interval in seconds (~125Hz)
 FLUSH_INTERVAL = 0.008
+
+# Seconds between log lines about rejected datagrams, so a flood can't fill the log
+REJECT_LOG_INTERVAL = 10.0
 
 
 class UDPTransport(asyncio.DatagramProtocol):
@@ -28,14 +36,21 @@ class UDPTransport(asyncio.DatagramProtocol):
     Outbound: events are queued and flushed at FLUSH_INTERVAL.
     Mouse moves are coalesced (deltas accumulated) to reduce packet count.
 
-    Inbound: datagrams are decoded and passed to a callback.
+    Inbound: datagrams are authenticated, decoded and passed to a callback.
+
+    Nothing is sent without a signer, and nothing is accepted that
+    *verifier* doesn't vouch for.
     """
 
     def __init__(
         self,
         on_events: Callable[[list[InputEvent]], None],
         on_error: Callable[[Exception], None] | None = None,
+        verifier: DatagramVerifier | None = None,
     ) -> None:
+        self._verifier = verifier or DatagramVerifier()
+        self._signer: DatagramSigner | None = None
+        self._last_reject_log: float | None = None
         self._on_events = on_events
         self._on_error = on_error
         self._transport: asyncio.DatagramTransport | None = None
@@ -53,6 +68,14 @@ class UDPTransport(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         try:
+            data = self._verifier.open(data)
+        except PairingError as e:
+            now = time.monotonic()
+            if self._last_reject_log is None or now - self._last_reject_log >= REJECT_LOG_INTERVAL:
+                self._last_reject_log = now
+                log.warning("Rejected input from %s: %s", addr[0], e)
+            return
+        try:
             _version, _flags, session, events = decode_datagram(data)
             self.received_session = session
             self._on_events(events)
@@ -68,9 +91,10 @@ class UDPTransport(asyncio.DatagramProtocol):
         if self._flush_task and not self._flush_task.done():
             self._flush_task.cancel()
 
-    def set_target(self, host: str, port: int = DEFAULT_UDP_PORT) -> None:
-        """Set the target peer address for sending events."""
+    def set_target(self, host: str, port: int = DEFAULT_UDP_PORT, *, signer: DatagramSigner) -> None:
+        """Set the peer to send events to, and the signer for its connection."""
         self._target = (host, port)
+        self._signer = signer
 
     def set_focus_session(self, session: int) -> None:
         """Tag outgoing events with the current focus session."""
@@ -118,7 +142,7 @@ class UDPTransport(asyncio.DatagramProtocol):
 
     def _flush(self) -> None:
         """Encode and send all queued events."""
-        if self._transport is None or self._target is None:
+        if self._transport is None or self._target is None or self._signer is None:
             return
 
         self._close_coalesced_move()
@@ -132,7 +156,7 @@ class UDPTransport(asyncio.DatagramProtocol):
             self._send_queue = self._send_queue[MAX_EVENTS_PER_BATCH:]
             try:
                 data = encode_batch(batch, session=self._focus_session)
-                self._transport.sendto(data, self._target)
+                self._transport.sendto(self._signer.seal(data), self._target)
             except (ValueError, OSError):
                 pass  # Drop on encode/send failure; fire-and-forget
 
@@ -152,6 +176,7 @@ async def create_udp_transport(
     bind_port: int = DEFAULT_UDP_PORT,
     on_error: Callable[[Exception], None] | None = None,
     sock_opts: SocketOptions | None = None,
+    verifier: DatagramVerifier | None = None,
 ) -> tuple[asyncio.DatagramTransport, UDPTransport]:
     """Create and bind a UDP transport with LAN-optimized socket options.
 
@@ -160,7 +185,7 @@ async def create_udp_transport(
     """
     loop = asyncio.get_running_loop()
     transport, protocol = await loop.create_datagram_endpoint(
-        lambda: UDPTransport(on_events=on_events, on_error=on_error),
+        lambda: UDPTransport(on_events=on_events, on_error=on_error, verifier=verifier),
         local_addr=(bind_host, bind_port),
     )
     # Apply low-latency socket options to the underlying socket

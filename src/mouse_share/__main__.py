@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import contextlib
 import dataclasses
+import getpass
 import logging
 import logging.handlers
 import platform
@@ -17,7 +18,8 @@ from typing import TYPE_CHECKING
 
 from mouse_share import autostart
 from mouse_share.app import App
-from mouse_share.config import default_config_path, load_config, save_config
+from mouse_share.config import default_config_path, ensure_pairing_key, load_config, save_config
+from mouse_share.net.auth import normalize_pairing_key
 from mouse_share.net.local_api import DEFAULT_LOCAL_API_PORT
 from mouse_share.net.protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
 from mouse_share.platform import create_capture_backend, create_emulate_backend
@@ -94,6 +96,16 @@ def main() -> int:
         help="Remove HOST from the saved peers that are reconnected on startup, then exit",
     )
     parser.add_argument(
+        "--show-pairing-key",
+        action="store_true",
+        help="Print this machine's pairing key (creating one if needed), then exit",
+    )
+    parser.add_argument(
+        "--set-pairing-key",
+        action="store_true",
+        help="Ask for the pairing key shown on another machine and save it, then exit",
+    )
+    parser.add_argument(
         "--install-autostart",
         action="store_true",
         help="Start mouse-share (no console) at Windows sign-in with the other options given, then exit",
@@ -138,6 +150,22 @@ def main() -> int:
         print(f"Forgot {args.forget}")
         return 0
 
+    if args.set_pairing_key:
+        # Prompted for rather than an option, so it stays out of shell history
+        key = getpass.getpass("Pairing key: ")
+        try:
+            normalize_pairing_key(key)
+        except ValueError as e:
+            print(e)
+            return 1
+        save_config(dataclasses.replace(config, pairing_key=key.strip()), config_path)
+        print("Pairing key saved. Restart mouse-share if it is running.")
+        return 0
+
+    if args.show_pairing_key:
+        print(ensure_pairing_key(config_path)[0])
+        return 0
+
     if args.install_autostart or args.uninstall_autostart:
         if args.uninstall_autostart:
             autostart.disable()
@@ -151,8 +179,20 @@ def main() -> int:
         logging.error("mouse-share is already running; close it first")
         return 1
 
+    try:
+        pairing_key, created = ensure_pairing_key(config_path)
+    except OSError as e:
+        logging.error("Can't save a pairing key: %s", e)
+        return 1
+    if created:
+        logging.warning(
+            "Created a pairing key. Run 'mouse-share --show-pairing-key' here and "
+            "'mouse-share --set-pairing-key' on each other machine to pair them.",
+        )
+
     config = dataclasses.replace(
         config,
+        pairing_key=pairing_key,
         local_peer_id=args.peer_id or config.local_peer_id or platform.node(),
         tcp_port=args.tcp_port or config.tcp_port,
         udp_port=args.udp_port or config.udp_port,

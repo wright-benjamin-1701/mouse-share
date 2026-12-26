@@ -27,6 +27,7 @@ from mouse_share.edge.detector import EdgeDetector
 from mouse_share.edge.layout import Edge, ScreenInfo, ScreenLayout, default_offset
 from mouse_share.event.held import HeldInput
 from mouse_share.event.types import InputEvent, MouseMove
+from mouse_share.net.auth import DatagramSigner, DatagramVerifier, PairingError
 from mouse_share.net.control import (
     ControlConnection,
     ControlServer,
@@ -116,6 +117,9 @@ class App:
         self._peer_connections: dict[str, ControlConnection] = {}
         self._inbound_connections: dict[str, ControlConnection] = {}
         self._udp_transport: UDPTransport | None = None
+        self._udp_verifier = DatagramVerifier()
+        # Where to send input for each peer we drive, and the signer for it
+        self._udp_routes: dict[str, tuple[str, DatagramSigner]] = {}
         self._udp_asyncio_transport: asyncio.DatagramTransport | None = None
         self._probe_transport: asyncio.DatagramTransport | None = None
 
@@ -269,7 +273,7 @@ class App:
         tcp_port = self._config.tcp_port
         udp_port = self._config.udp_port
 
-        self._control_server = ControlServer(self._on_inbound_connection)
+        self._control_server = ControlServer(self._on_inbound_connection, self._config.pairing_key)
         await self._control_server.start(port=tcp_port)
         log.info("Control server listening on port %d", tcp_port)
 
@@ -280,6 +284,7 @@ class App:
         self._udp_asyncio_transport, self._udp_transport = await create_udp_transport(
             on_events=self._on_remote_events,
             bind_port=udp_port,
+            verifier=self._udp_verifier,
         )
 
         if self._config.local_api_port:
@@ -365,7 +370,7 @@ class App:
         ``OSError`` if the peer can't be reached.
         """
         log.info("Connecting to %s:%d...", host, port)
-        conn = await connect_to_peer(host, port)
+        conn = await connect_to_peer(host, port, pairing_key=self._config.pairing_key)
 
         # Exchange hellos with monitor info
         await conn.send_hello(self._local_monitors)
@@ -397,6 +402,7 @@ class App:
         log.info("Connected to peer: %s", peer_id)
 
         # Run link probing to find the fastest path
+        udp_host = host
         peer_nics = conn.peer_nics
         if peer_nics:
             link = await select_best_link(peer_nics)
@@ -405,13 +411,11 @@ class App:
                     "Best link: %s → %s (%.0f μs median RTT)",
                     link.local_ip, link.remote_ip, link.median_rtt_us,
                 )
-                # Point UDP transport at the peer's best IP
-                self._udp_transport.set_target(link.remote_ip, self._config.udp_port)  # type: ignore[union-attr]
+                udp_host = link.remote_ip
             else:
                 log.warning("No reachable link to peer; using TCP host for UDP")
-                self._udp_transport.set_target(host, self._config.udp_port)  # type: ignore[union-attr]
-        else:
-            self._udp_transport.set_target(host, self._config.udp_port)  # type: ignore[union-attr]
+        if conn.session_keys is not None:
+            self._udp_routes[peer_id] = (udp_host, DatagramSigner(conn.session_keys))
 
         self._peer_connections[peer_id] = conn
         run_task.add_done_callback(lambda _: self._on_outbound_closed(peer_id, conn))
@@ -436,6 +440,8 @@ class App:
             run_task = None
             try:
                 run_task = await asyncio.wait_for(self._connect_to_peer(host, port), CONNECT_TIMEOUT)
+            except PairingError as e:
+                log.warning("Pairing with %s:%d failed: %s; retrying in %ds", host, port, e, delay)
             except (OSError, TimeoutError) as e:
                 log.info("Can't reach %s:%d (%s); retrying in %ds", host, port, e or type(e).__name__, delay)
             if run_task is not None:
@@ -476,6 +482,7 @@ class App:
             return
         log.info("Connection to %s closed", peer_id)
         del self._peer_connections[peer_id]
+        self._udp_routes.pop(peer_id, None)
         if self._remote_peer_id == peer_id:
             self._advance_capture_epoch()
             self._state = AppState.ACTIVE_LOCAL
@@ -658,6 +665,9 @@ class App:
             )
 
         conn.on(ControlMessageType.SCREEN_CONFIG, on_screen_config)
+        session_keys = conn.session_keys
+        if session_keys is not None:
+            self._udp_verifier.add(session_keys)
         run_task = asyncio.create_task(conn.run())
 
         peer_id: str | None = None
@@ -672,6 +682,8 @@ class App:
             await run_task
         finally:
             log.info("Control connection from %s closed", peer)
+            if session_keys is not None:
+                self._udp_verifier.remove(session_keys)
             if peer_id is not None:
                 if self._inbound_connections.get(peer_id) is conn:
                     del self._inbound_connections[peer_id]
@@ -861,6 +873,9 @@ class App:
         session = conn.begin_focus()
         self._outgoing_session = session
         if self._udp_transport is not None:
+            route = self._udp_routes.get(peer_id)
+            if route is not None:
+                self._udp_transport.set_target(route[0], self._config.udp_port, signer=route[1])
             self._udp_transport.set_focus_session(session)
         self._release_capture_ignore(grace=0)
         self._advance_capture_epoch()

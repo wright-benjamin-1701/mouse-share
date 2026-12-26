@@ -10,6 +10,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes
 import logging
+import sys
 import threading
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mouse_share.event.types import InputEvent
+
+# Lets the type checker resolve the Windows-only ctypes API on every platform
+assert sys.platform == "win32"
 
 log = logging.getLogger(__name__)
 
@@ -57,8 +61,8 @@ SM_CXSCREEN = 0
 SM_CYSCREEN = 1
 
 # ctypes function signatures
-user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
 
 HOOKPROC = ctypes.WINFUNCTYPE(
     ctypes.wintypes.LPARAM,
@@ -117,6 +121,10 @@ _BUTTON_MAP: dict[int, tuple[MouseButtonCode, bool]] = {
     WM_MBUTTONDOWN: (MouseButtonCode.MIDDLE, True),
     WM_MBUTTONUP: (MouseButtonCode.MIDDLE, False),
 }
+
+
+def _call_next_hook(n_code: int, w_param: int, l_param: int) -> int:
+    return int(user32.CallNextHookEx(None, n_code, w_param, l_param))
 
 
 class WindowsCapture:
@@ -226,7 +234,7 @@ class WindowsCapture:
 
             # Skip injected events to avoid capturing our own SendInput output
             if info.flags & LLMHF_INJECTED:
-                return user32.CallNextHookEx(None, n_code, w_param, l_param)
+                return _call_next_hook(n_code, w_param, l_param)
 
             event = None if self._ignoring else self._parse_mouse_event(w_param, info)
             if event is not None:
@@ -235,7 +243,7 @@ class WindowsCapture:
             if self._suppressing:
                 return 1
 
-        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+        return _call_next_hook(n_code, w_param, l_param)
 
     def _parse_mouse_event(
         self,
@@ -306,14 +314,14 @@ class WindowsCapture:
             info = ctypes.cast(l_param, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
 
             if info.flags & LLMHF_INJECTED:
-                return user32.CallNextHookEx(None, n_code, w_param, l_param)
+                return _call_next_hook(n_code, w_param, l_param)
 
             hid = windows_to_hid(info.vkCode)
             if hid is not None:
                 pressed = w_param in (WM_KEYDOWN, WM_SYSKEYDOWN)
                 if self._hotkey.key_event(hid, pressed) and self._escape_cb is not None:
                     self._escape_cb()
-                    return user32.CallNextHookEx(None, n_code, w_param, l_param)
+                    return _call_next_hook(n_code, w_param, l_param)
 
                 if not self._ignoring:
                     if pressed:
@@ -324,4 +332,4 @@ class WindowsCapture:
             if self._suppressing:
                 return 1
 
-        return user32.CallNextHookEx(None, n_code, w_param, l_param)
+        return _call_next_hook(n_code, w_param, l_param)

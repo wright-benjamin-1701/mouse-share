@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from mouse_share.platform import create_capture_backend, create_emulate_backend
+from mouse_share.platform import _is_wayland, create_capture_backend, create_emulate_backend
 
 
 class TestPlatformDetection:
@@ -20,32 +20,25 @@ class TestPlatformDetection:
             with pytest.raises(RuntimeError, match="Unsupported platform"):
                 create_emulate_backend()
 
-    def test_darwin_not_implemented_capture(self) -> None:
-        with patch("mouse_share.platform.sys") as mock_sys:
-            mock_sys.platform = "darwin"
-            with pytest.raises(RuntimeError, match="macOS"):
-                create_capture_backend()
-
-    def test_darwin_not_implemented_emulate(self) -> None:
-        with patch("mouse_share.platform.sys") as mock_sys:
-            mock_sys.platform = "darwin"
-            with pytest.raises(RuntimeError, match="macOS"):
-                create_emulate_backend()
-
-    def test_wayland_not_supported_capture(self) -> None:
+    @pytest.mark.parametrize("create", [create_capture_backend, create_emulate_backend])
+    def test_macos_without_its_extra_says_what_to_install(self, create) -> None:
         with (
             patch("mouse_share.platform.sys") as mock_sys,
-            patch.dict("os.environ", {"XDG_SESSION_TYPE": "wayland"}),
+            patch.dict("sys.modules", {
+                "Quartz": None, "mouse_share.capture.macos": None, "mouse_share.emulate.macos": None,
+            }),
         ):
-            mock_sys.platform = "linux"
-            with pytest.raises(RuntimeError, match="Wayland"):
-                create_capture_backend()
+            mock_sys.platform = "darwin"
+            with pytest.raises(RuntimeError, match="--extra macos"):
+                create()
 
-    def test_wayland_not_supported_emulate(self) -> None:
-        with (
-            patch("mouse_share.platform.sys") as mock_sys,
-            patch.dict("os.environ", {"XDG_SESSION_TYPE": "wayland"}),
-        ):
-            mock_sys.platform = "linux"
-            with pytest.raises(RuntimeError, match="Wayland"):
-                create_emulate_backend()
+    @pytest.mark.parametrize(("env", "expected"), [
+        ({"XDG_SESSION_TYPE": "wayland"}, True),
+        ({"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "wayland-0"}, False),
+        ({"XDG_SESSION_TYPE": "tty", "WAYLAND_DISPLAY": "wayland-0"}, True),
+        ({"WAYLAND_DISPLAY": "wayland-0"}, True),
+        ({"DISPLAY": ":0"}, False),
+    ])
+    def test_wayland_detection(self, env: dict[str, str], expected: bool) -> None:
+        with patch.dict("os.environ", env, clear=True):
+            assert _is_wayland() is expected

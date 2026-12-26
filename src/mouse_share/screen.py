@@ -1,4 +1,4 @@
-"""Multi-monitor detection — auto-detect connected displays on Linux (X11) and Windows."""
+"""Multi-monitor detection — auto-detect connected displays on Linux, macOS and Windows."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ def detect_monitors() -> list[MonitorInfo]:
             return _detect_x11()
         if sys.platform == "win32":
             return _detect_windows()
+        if sys.platform == "darwin":
+            return _detect_macos()
     except Exception:
         log.debug("Monitor detection failed", exc_info=True)
     return []
@@ -39,8 +41,8 @@ def detect_monitors() -> list[MonitorInfo]:
 
 def _detect_x11() -> list[MonitorInfo]:
     """Detect monitors via Xlib RandR extension."""
-    from Xlib import display as xdisplay  # type: ignore[import-untyped]
-    from Xlib.ext import randr  # type: ignore[import-untyped]
+    from Xlib import display as xdisplay
+    from Xlib.ext import randr
 
     d = xdisplay.Display()
     try:
@@ -84,12 +86,36 @@ def _detect_x11() -> list[MonitorInfo]:
         d.close()
 
 
+def _detect_macos() -> list[MonitorInfo]:
+    """Detect monitors via Quartz, in points (the units of cursor coordinates)."""
+    import Quartz
+
+    error, display_ids, _count = Quartz.CGGetActiveDisplayList(32, None, None)
+    if error:
+        return []
+    main_id = Quartz.CGMainDisplayID()
+    monitors: list[MonitorInfo] = []
+    for display_id in display_ids:
+        bounds = Quartz.CGDisplayBounds(display_id)
+        monitors.append(MonitorInfo(
+            name=f"display-{display_id}",
+            x=int(bounds.origin.x),
+            y=int(bounds.origin.y),
+            width=int(bounds.size.width),
+            height=int(bounds.size.height),
+            is_primary=display_id == main_id,
+        ))
+    return monitors
+
+
 def _detect_windows() -> list[MonitorInfo]:
     """Detect monitors via Win32 EnumDisplayMonitors + GetMonitorInfoW."""
+    if sys.platform != "win32":
+        return []
     import ctypes
     import ctypes.wintypes
 
-    user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+    user32 = ctypes.windll.user32
 
     monitors: list[MonitorInfo] = []
 
@@ -135,3 +161,23 @@ def _detect_windows() -> list[MonitorInfo]:
     callback = monitor_enum_proc(_enum_callback)
     user32.EnumDisplayMonitors(None, None, callback, 0)
     return monitors
+
+
+def clamp_move(monitors: list[MonitorInfo], position: tuple[int, int], dx: int, dy: int) -> tuple[int, int]:
+    """Where a cursor at *position* ends up after a move, staying on a monitor.
+
+    Mirrors what the OS does with a real mouse: it crosses freely between
+    adjacent monitors and stops at the outer edges.
+    """
+    x, y = position[0] + dx, position[1] + dy
+    if not monitors or any(_contains(m, x, y) for m in monitors):
+        return x, y
+    current = next((m for m in monitors if _contains(m, *position)), monitors[0])
+    return (
+        max(current.x, min(x, current.x + current.width - 1)),
+        max(current.y, min(y, current.y + current.height - 1)),
+    )
+
+
+def _contains(monitor: MonitorInfo, x: int, y: int) -> bool:
+    return monitor.x <= x < monitor.x + monitor.width and monitor.y <= y < monitor.y + monitor.height

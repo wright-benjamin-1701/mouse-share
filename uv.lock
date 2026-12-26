@@ -208,6 +208,7 @@ dev = [
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "ruff" },
+    { name = "types-python-xlib" },
 ]
 linux = [
     { name = "evdev" },
@@ -229,6 +230,7 @@ requires-dist = [
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
     { name = "python-xlib", marker = "extra == 'linux'", specifier = ">=0.33" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.7" },
+    { name = "types-python-xlib", marker = "extra == 'dev'", specifier = ">=0.33" },
 ]
 
 [[package]]
@@ -545,6 +547,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/94/e7/b2c673351809dca68a0e064b6af791aa332cf192da575fd474ed7d6f16a2/six-1.17.0.tar.gz", hash = "sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81", size = 34031 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl", hash = "sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274", size = 11050 },
+]
+
+[[package]]
+name = "types-python-xlib"
+version = "0.33.0.20261206"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/bc/45/587ec2376970a4c944cf45339cb30c23d3a0ddd1e04974dc02e0ec96f70f/types_python_xlib-0.33.0.20261206.tar.gz", hash = "sha256:dc317aea71b26972bb8dba18eb1fe2e2c4ce09ea679ff0909ed5b074d9393103", size = 55607 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ac/1d/6318e92d9d48f72f7efdbc39ee0c507887b1d41511106efd3c58522e3df4/types_python_xlib-0.33.0.20261206-py3-none-any.whl", hash = "sha256:eff28428cd8679965ecbe995f373a68099bb21f4dd668e58436885903f9fdc25", size = 67702 },
 ]
 
 [[package]]

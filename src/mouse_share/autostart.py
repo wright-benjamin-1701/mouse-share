@@ -7,6 +7,7 @@ from pathlib import Path
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "MouseShare"
+_WINDOWS_ONLY = "Autostart is only available on Windows; see docs/runbook.md for systemd and launchd setup."
 
 _mutex_handle: int | None = None
 
@@ -25,6 +26,9 @@ def launch_command(extra_args: list[str]) -> str:
 
 
 def enable(extra_args: list[str]) -> str:
+    """Add the sign-in entry and return the command it runs."""
+    if sys.platform != "win32":
+        raise RuntimeError(_WINDOWS_ONLY)
     import winreg
 
     cmd = launch_command(extra_args)
@@ -34,6 +38,9 @@ def enable(extra_args: list[str]) -> str:
 
 
 def disable() -> None:
+    """Remove the sign-in entry, if there is one."""
+    if sys.platform != "win32":
+        raise RuntimeError(_WINDOWS_ONLY)
     import winreg
 
     try:

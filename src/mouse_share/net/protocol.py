@@ -9,7 +9,10 @@ from __future__ import annotations
 import json
 import struct
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import asyncio
 
 PROTOCOL_VERSION = 2
 DEFAULT_UDP_PORT = 24801
@@ -23,6 +26,8 @@ MAX_CONTROL_MESSAGE_SIZE = 1024 * 1024  # 1 MiB (clipboard images can be large)
 class ControlMessageType(StrEnum):
     """TCP control channel message types."""
 
+    AUTH_CHALLENGE = "auth_challenge"
+    AUTH_RESPONSE = "auth_response"
     HELLO = "hello"
     SCREEN_CONFIG = "screen_config"
     SWITCH_FOCUS = "switch_focus"
@@ -65,23 +70,25 @@ def decode_control_message(data: bytes) -> tuple[ControlMessageType, dict[str, A
     return msg_type, payload
 
 
-async def read_length_prefixed(reader: Any) -> bytes:
+async def read_length_prefixed(
+    reader: asyncio.StreamReader, max_size: int = MAX_CONTROL_MESSAGE_SIZE,
+) -> bytes:
     """Read a length-prefixed message from an asyncio StreamReader.
 
     Returns the message bytes (without the length prefix).
     Raises ConnectionError if the connection is closed.
-    Raises ValueError if the message exceeds MAX_CONTROL_MESSAGE_SIZE.
+    Raises ValueError if the message exceeds *max_size*.
     """
     length_data = await reader.readexactly(_LENGTH_PREFIX.size)
     (length,) = _LENGTH_PREFIX.unpack(length_data)
 
-    if length > MAX_CONTROL_MESSAGE_SIZE:
+    if length > max_size:
         raise ValueError(f"Control message too large: {length} bytes")
 
     return await reader.readexactly(length)
 
 
-async def write_length_prefixed(writer: Any, data: bytes) -> None:
+async def write_length_prefixed(writer: asyncio.StreamWriter, data: bytes) -> None:
     """Write a length-prefixed message to an asyncio StreamWriter."""
     writer.write(_LENGTH_PREFIX.pack(len(data)) + data)
     await writer.drain()

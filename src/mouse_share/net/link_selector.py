@@ -20,6 +20,7 @@ import statistics
 import struct
 import time
 from dataclasses import dataclass
+from typing import cast
 
 from mouse_share.net.protocol import DEFAULT_UDP_PORT
 from mouse_share.net.sockopt import NICInfo, SocketOptions, list_nics
@@ -137,7 +138,7 @@ async def run_probe_responder(
         _ProbeResponder,
         local_addr=(bind_host, port),
     )
-    return transport, protocol  # type: ignore[return-value]
+    return transport, protocol
 
 
 class _ProbeResponder(asyncio.DatagramProtocol):
@@ -145,10 +146,10 @@ class _ProbeResponder(asyncio.DatagramProtocol):
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if len(data) == PROBE_SIZE and data[:8] == PROBE_MAGIC:
-            self.transport.sendto(data, addr)  # type: ignore[union-attr]
+            self.transport.sendto(data, addr)
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
-        self.transport = transport
+        self.transport = cast("asyncio.DatagramTransport", transport)
 
 
 async def _probe_pair(
@@ -178,10 +179,9 @@ async def _probe_pair(
         )
 
     try:
-        client: _ProbeClient = protocol  # type: ignore[assignment]
         for seq in range(probe_count):
             rtt = await asyncio.wait_for(
-                client.send_probe(seq),
+                protocol.send_probe(seq),
                 timeout=timeout / probe_count,
             )
             if rtt is not None:

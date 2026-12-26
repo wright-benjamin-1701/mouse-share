@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import sys
 from typing import TYPE_CHECKING
 
 from mouse_share.event.scancode import hid_to_windows
@@ -18,6 +19,9 @@ from mouse_share.event.types import (
 
 if TYPE_CHECKING:
     from mouse_share.event.types import InputEvent
+
+# Lets the type checker resolve the Windows-only ctypes API on every platform
+assert sys.platform == "win32"
 
 # SendInput constants
 INPUT_MOUSE = 0
@@ -37,7 +41,7 @@ KEYEVENTF_KEYUP = 0x0002
 XBUTTON1 = 0x0001
 XBUTTON2 = 0x0002
 
-user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+user32 = ctypes.windll.user32
 
 
 class MOUSEINPUT(ctypes.Structure):

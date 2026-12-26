@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import platform
 import time
 from typing import Any
 
+from mouse_share.net.auth import SessionKeys, authenticate_client, authenticate_server
 from mouse_share.net.protocol import (
     DEFAULT_TCP_PORT,
     PROTOCOL_VERSION,
@@ -21,6 +23,8 @@ from mouse_share.net.protocol import (
 )
 from mouse_share.net.sockopt import NICInfo, SocketOptions, apply_tcp_opts, list_nics
 from mouse_share.screen import MonitorInfo
+
+log = logging.getLogger(__name__)
 
 
 class ControlConnection:
@@ -33,7 +37,9 @@ class ControlConnection:
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        session_keys: SessionKeys | None = None,
     ) -> None:
+        self.session_keys = session_keys
         self._reader = reader
         self._writer = writer
         self._peer_info: dict[str, Any] = {}
@@ -228,10 +234,11 @@ class ControlConnection:
 
 
 class ControlServer:
-    """TCP server accepting control connections from peers."""
+    """TCP server accepting control connections from peers that hold the pairing key."""
 
-    def __init__(self, on_connection: Any, sock_opts: SocketOptions | None = None) -> None:
+    def __init__(self, on_connection: Any, pairing_key: str, sock_opts: SocketOptions | None = None) -> None:
         self._on_connection = on_connection
+        self._pairing_key = pairing_key
         self._sock_opts = sock_opts
         self._server: asyncio.Server | None = None
 
@@ -242,8 +249,13 @@ class ControlServer:
         sock = writer.get_extra_info("socket")
         if sock is not None:
             apply_tcp_opts(sock, self._sock_opts)
-        conn = ControlConnection(reader, writer)
-        await self._on_connection(conn)
+        try:
+            session_keys = await authenticate_server(reader, writer, self._pairing_key)
+        except OSError as e:
+            log.warning("Rejected unauthenticated peer %s: %s", writer.get_extra_info("peername"), e)
+            writer.close()
+            return
+        await self._on_connection(ControlConnection(reader, writer, session_keys))
 
     async def stop(self) -> None:
         if self._server:
@@ -254,11 +266,21 @@ class ControlServer:
 async def connect_to_peer(
     host: str,
     port: int = DEFAULT_TCP_PORT,
+    *,
+    pairing_key: str,
     sock_opts: SocketOptions | None = None,
 ) -> ControlConnection:
-    """Establish a TCP control connection to a peer with LAN-optimized socket options."""
+    """Connect to a peer with LAN-optimized socket options and authenticate it.
+
+    Raises PairingError if the peer doesn't hold the same pairing key.
+    """
     reader, writer = await asyncio.open_connection(host, port)
     sock = writer.get_extra_info("socket")
     if sock is not None:
         apply_tcp_opts(sock, sock_opts)
-    return ControlConnection(reader, writer)
+    try:
+        session_keys = await authenticate_client(reader, writer, pairing_key)
+    except BaseException:  # including cancellation by the caller's timeout
+        writer.close()
+        raise
+    return ControlConnection(reader, writer, session_keys)
