@@ -133,6 +133,10 @@ uv run ruff check src/ tests/
 uv run mypy src/
 ```
 
+GitHub Actions (`.github/workflows/ci.yml`) runs these checks on every push and pull request with Python 3.12 on
+Ubuntu. It also runs the unit tests on macOS and Windows, where failures are shown but don't fail the run until those
+jobs are known to pass (then remove `continue-on-error`).
+
 ---
 
 ## 4. Auto-Start on Boot
